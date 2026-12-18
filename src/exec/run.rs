@@ -19,6 +19,7 @@ use super::guard::{Guard, GuardError, Proposal, ReviewMode, Signal};
 use super::map::Bounds;
 use super::safety::Step;
 use super::takeover::{self, Pause, Point};
+use super::overlay::{self, Mark};
 use super::{commands, keys, native, screen, Desktop};
 use crate::voice::Emit;
 
@@ -80,6 +81,25 @@ pub fn validate(steps: &[Step]) -> Result<()> {
                     bail!("第 {n} 步：不能打开 {text}");
                 }
             }
+            "label" => {
+                if s.x.is_none() || s.y.is_none() || text.trim().is_empty() || text.chars().count() > 200 {
+                    bail!("第 {n} 步：标注要有位置和 1–200 字的文字");
+                }
+            }
+            "box" | "line" => {
+                let ok = |v: Option<f64>| v.is_some_and(|v| v.is_finite() && v > 0.0);
+                if s.x.is_none() || s.y.is_none() || !ok(s.w) || !ok(s.h) || s.x.unwrap() + s.w.unwrap() > 1000.0 || s.y.unwrap() + s.h.unwrap() > 1000.0 {
+                    bail!("第 {n} 步：框和线要有位置和不超出画面的大小");
+                }
+                if text.chars().count() > 200 {
+                    bail!("第 {n} 步：说明最多 200 字");
+                }
+            }
+            "point" => {
+                if text.trim().is_empty() || text.chars().count() > 160 {
+                    bail!("第 {n} 步：要指出的控件名字要在 1–160 字之间");
+                }
+            }
             "wait" => {}
             other => bail!("第 {n} 步：不支持的动作 {other}"),
         }
@@ -92,8 +112,9 @@ pub fn answer(id: u64, allow: bool) -> bool {
     PENDING.lock().unwrap().get(&id).is_some_and(|tx| tx.send(allow).is_ok())
 }
 
-/// 停止正在执行的任务
+/// 停止正在执行的任务（连同浮层上的标记）
 pub fn cancel() -> bool {
+    overlay::clear();
     CURRENT.lock().unwrap().as_ref().map(|s| s.abort()).is_some()
 }
 
@@ -165,7 +186,28 @@ fn failed(e: anyhow::Error) -> GuardError {
     GuardError::Takeover(Pause::Failed(e.to_string()))
 }
 
-fn step(g: &mut Guard<Desktop>, s: &Step, more: bool, bounds: Bounds, require_review: bool) -> Result<String, GuardError> {
+fn step(g: &mut Guard<Desktop>, s: &Step, more: bool, bounds: Bounds, require_review: bool, marks: &mut Vec<Mark>) -> Result<String, GuardError> {
+    // 标记只画在浮层上，不碰桌面，不用过门控；同一个任务里的标记叠在一起显示
+    let mark = match s.action.as_str() {
+        "label" => Some(Mark::Label { x: s.x.unwrap_or(500.0), y: s.y.unwrap_or(400.0), text: s.text.clone().unwrap_or_default() }),
+        "box" => Some(Mark::Box { x: s.x.unwrap_or(0.0), y: s.y.unwrap_or(0.0), w: s.w.unwrap_or(0.0), h: s.h.unwrap_or(0.0), text: s.text.clone() }),
+        "line" => Some(Mark::Line { x: s.x.unwrap_or(0.0), y: s.y.unwrap_or(0.0), w: s.w.unwrap_or(0.0), h: s.h.unwrap_or(0.0), text: s.text.clone() }),
+        _ => None,
+    };
+    if let Some(m) = mark {
+        if !overlay::available() {
+            return Err(failed(anyhow::anyhow!("这台电脑不支持浮层（需要 Windows 10 2004 或更新版本）")));
+        }
+        marks.push(m);
+        overlay::show(marks.clone());
+        return Ok(String::new());
+    }
+    if s.action == "point" {
+        if !g.point(s.text.as_deref().unwrap_or(""), "auto") {
+            return Err(failed(anyhow::anyhow!("前台窗口里找不到唯一叫这个名字的按钮")));
+        }
+        return Ok(String::new());
+    }
     // 按键必须发到确认之前的那个窗口
     let target = matches!(s.action.as_str(), "type" | "press").then(native::foreground);
     let same_window = || if target == Some(native::foreground()) { Ok(()) } else { Err(GuardError::TargetChanged) };
@@ -249,9 +291,10 @@ pub fn run(params: RunParams, emit: Emit) -> Value {
     g.observe(screen::capture().map(Arc::new), false);
     let total = params.steps.len();
     let mut feedback = Vec::new();
+    let mut marks = Vec::new();
     for (i, s) in params.steps.iter().enumerate() {
         emit("desktop.step", json!({ "index": i, "total": total, "action": s.action }));
-        match step(&mut g, s, i + 1 < total, bounds, params.require_review) {
+        match step(&mut g, s, i + 1 < total, bounds, params.require_review, &mut marks) {
             Ok(text) => {
                 feedback.push(text);
                 if g.unverified {
@@ -296,7 +339,13 @@ mod tests {
         assert!(validate(&[Step { dy: Some(-3.0), ..s("scroll") }]).is_ok());
         assert!(validate(&[Step { text: Some("calculator".into()), ..s("open") }]).is_ok());
         assert!(validate(&[Step { text: Some("cmd.exe".into()), ..s("open") }]).is_err());
-        for bad in ["open", "record", "copy_region", "drag", ""] {
+        assert!(validate(&[Step { x: Some(500.0), y: Some(400.0), text: Some("看这里".into()), ..s("label") }]).is_ok());
+        assert!(validate(&[Step { x: Some(500.0), y: Some(400.0), ..s("label") }]).is_err());
+        assert!(validate(&[Step { x: Some(100.0), y: Some(100.0), w: Some(200.0), h: Some(50.0), ..s("box") }]).is_ok());
+        assert!(validate(&[Step { x: Some(900.0), y: Some(100.0), w: Some(200.0), h: Some(50.0), ..s("box") }]).is_err());
+        assert!(validate(&[Step { x: Some(100.0), y: Some(100.0), w: Some(0.0), h: Some(50.0), ..s("line") }]).is_err());
+        assert!(validate(&[Step { text: Some("指出静音按钮".into()), ..s("point") }]).is_ok());
+        for bad in ["open", "record", "copy_region", "drag", "numbers", "pick", ""] {
             assert!(validate(&[s(bad)]).is_err(), "{bad}");
         }
     }

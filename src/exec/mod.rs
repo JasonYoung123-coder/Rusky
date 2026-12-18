@@ -16,6 +16,7 @@ pub mod guard;
 pub mod keys;
 #[allow(dead_code)]
 pub mod map;
+pub mod paint;
 #[allow(dead_code)]
 pub mod safety;
 #[allow(dead_code)]
@@ -26,6 +27,8 @@ pub mod takeover;
 pub mod controls;
 #[cfg(windows)]
 pub mod native;
+#[cfg(windows)]
+pub mod overlay;
 #[cfg(windows)]
 pub mod run;
 #[cfg(windows)]
@@ -60,6 +63,33 @@ pub fn command_match(params: &Value) -> anyhow::Result<Value> {
         return Ok(json!({ "step": null }));
     }
     let Some(mut c) = commands::matches(text) else { return Ok(json!({ "step": null })) };
+    #[cfg(windows)]
+    {
+        let what = c.step.text.clone().unwrap_or_default();
+        match c.step.action.as_str() {
+            "numbers" if what == "show" => {
+                return Ok(match show_numbers() {
+                    Ok(n) => json!({ "step": null, "label": c.label, "done": true, "hint": format!("给 {n} 个控件编了号，20 秒内说“点击编号 几”") }),
+                    Err(e) => json!({ "step": null, "label": c.label, "error": e }),
+                });
+            }
+            "numbers" => {
+                hide_numbers();
+                return Ok(json!({ "step": null, "label": c.label, "done": true }));
+            }
+            "pick" => {
+                return Ok(match pick_number(what.parse().unwrap_or(0)) {
+                    Ok((step, label)) => json!({ "step": step, "label": label, "review": true }),
+                    Err(e) => json!({ "step": null, "label": c.label, "error": e }),
+                });
+            }
+            _ if c.step.is_click() && c.step.x.is_none() && numbers_active() => {
+                return Ok(json!({ "step": null, "label": c.label, "error": "编号显示中：请说“点击编号 几”，或者“隐藏编号”" }));
+            }
+            // 说了别的指令，编号就作废
+            _ => hide_numbers(),
+        }
+    }
     if c.step.is_click() && c.step.x.is_none() {
         #[cfg(windows)]
         {
@@ -220,6 +250,63 @@ impl guard::Host for Desktop {
     fn review_mode(&self) -> guard::ReviewMode {
         self.mode
     }
+    fn show_label(&self, label: &str, x: i64, y: i64) {
+        overlay::show(vec![overlay::Mark::Label { x: x as f64, y: y as f64, text: label.into() }]);
+    }
+}
+
+// ---------------- 编号（"显示编号" / "点击编号 2" / "隐藏编号"） ----------------
+
+/// 显示中的编号：对应的控件和过期时间。点一次就作废，过期也作废
+#[cfg(windows)]
+static NUMBERS: std::sync::Mutex<Option<(Vec<map::Item>, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+fn numbers_active() -> bool {
+    matches!(&*NUMBERS.lock().unwrap(), Some((_, until)) if std::time::Instant::now() < *until)
+}
+
+#[cfg(windows)]
+fn hide_numbers() {
+    if NUMBERS.lock().unwrap().take().is_some() {
+        overlay::clear();
+    }
+}
+
+/// 给前台窗口里的可点控件编号并显示在浮层上，返回编了几个
+#[cfg(windows)]
+fn show_numbers() -> Result<usize, String> {
+    hide_numbers();
+    if !overlay::available() {
+        return Err("这台电脑不支持浮层（需要 Windows 10 2004 或更新版本）".into());
+    }
+    let display = screen::display_bounds().ok_or("读不到主显示器")?;
+    let view = ACCESS.snapshot().ok_or("读不到前台窗口的控件")?;
+    let items = map::control_map(Some(&view.snapshot), display);
+    let placed = paint::layout_numbers(&items, (display.width as f32, display.height as f32), 14.0 * overlay::scale());
+    if placed.is_empty() {
+        return Err("前台窗口里没有可以编号的控件".into());
+    }
+    let points = placed.iter().map(|(p, _)| *p).collect();
+    let targets: Vec<map::Item> = placed.iter().map(|(_, i)| (*i).clone()).collect();
+    let n = targets.len();
+    *NUMBERS.lock().unwrap() = Some((targets, std::time::Instant::now() + overlay::NUMBER_LIFETIME));
+    overlay::show(vec![overlay::Mark::Numbers(points)]);
+    Ok(n)
+}
+
+/// 选中一个编号：编号列表随即作废，返回要点击的一步（一定要人确认）
+#[cfg(windows)]
+fn pick_number(n: usize) -> Result<(safety::Step, String), String> {
+    let taken = NUMBERS.lock().unwrap().take();
+    overlay::clear();
+    let (targets, until) = taken.ok_or("没有显示中的编号：请先说“显示编号”")?;
+    if std::time::Instant::now() >= until {
+        return Err("编号已经过期：请重新说“显示编号”".into());
+    }
+    let item = n.checked_sub(1).and_then(|i| targets.get(i)).ok_or("没有这个编号：请重新说“显示编号”")?;
+    let step = safety::Step { action: "click".into(), x: Some(item.x as f64), y: Some(item.y as f64), ..Default::default() };
+    Ok((step, format!("点击编号 {n}「{}」", item.name)))
 }
 
 /// 命令行：截图计时，并检查静止画面连续两帧是否一致（门控靠它判断"有没有效果"）
@@ -248,6 +335,69 @@ pub fn screen_probe(repeat: usize, save: Option<std::path::PathBuf>) -> anyhow::
         screen::save_bmp(first, &path)?;
         println!("已保存：{}", path.display());
     }
+    Ok(())
+}
+
+/// 命令行：浮层自检。把示例标记合成到当前截图上存成 PNG（看外观），再真正显示几秒，
+/// 期间连截几帧和显示前比较，确认浮层不进截图
+#[cfg(windows)]
+pub fn overlay_probe(seconds: u64, save: Option<std::path::PathBuf>) -> anyhow::Result<()> {
+    use overlay::Mark;
+    let display = screen::display_bounds().ok_or_else(|| anyhow::anyhow!("读不到主显示器"))?;
+    let marks = vec![
+        Mark::Label { x: 500.0, y: 400.0, text: "看这里：Rusky 浮层".into() },
+        Mark::Label { x: 120.0, y: 20.0, text: "靠近顶部时放到下面".into() },
+        Mark::Box { x: 600.0, y: 600.0, w: 200.0, h: 120.0, text: Some("框和说明文字".into()) },
+        Mark::Line { x: 150.0, y: 650.0, w: 300.0, h: 150.0, text: None },
+        Mark::Numbers(vec![(display.width as f32 * 0.2, display.height as f32 * 0.5), (display.width as f32 * 0.25, display.height as f32 * 0.5)]),
+    ];
+    if let Some(path) = save {
+        let canvas = overlay::paint_scene(&marks, display);
+        let mut f = screen::capture().ok_or_else(|| anyhow::anyhow!("截图失败"))?;
+        // 按截图的缩放取浮层上对应的像素，做"源在上"合成（画布是预乘过的）
+        for y in 0..f.height {
+            for x in 0..f.width {
+                let cx = (x as u64 * canvas.width as u64 / f.width as u64) as u32;
+                let cy = (y as u64 * canvas.height as u64 / f.height as u64) as u32;
+                let i = ((cy * canvas.width + cx) * 4) as usize;
+                let (src, a) = (&canvas.px[i..i + 4], canvas.px[i + 3] as u32);
+                let j = ((y * f.width + x) * 4) as usize;
+                for k in 0..3 {
+                    f.bgra[j + k] = (src[k] as u32 + f.bgra[j + k] as u32 * (255 - a) / 255).min(255) as u8;
+                }
+            }
+        }
+        std::fs::write(&path, frame::png(&f))?;
+        println!("预览已保存：{}", path.display());
+    }
+    let before = screen::capture().ok_or_else(|| anyhow::anyhow!("截图失败"))?;
+    overlay::show(marks);
+    if !overlay::available() {
+        anyhow::bail!("浮层建不起来：这台电脑可能不支持排除出截图（需要 Windows 10 2004 或更新版本）");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    println!("浮层窗口显示中：{}，持续 {seconds} 秒", if overlay::visible() { "是" } else { "否" });
+    // 只比对标记所在的那几块：屏幕别处有时钟、动画在变，不能拿整帧比
+    let at = |x: f64, y: f64| safety::Step { action: "click".into(), x: Some(x), y: Some(y), ..Default::default() };
+    let spots = [at(500.0, 370.0), at(700.0, 600.0), at(300.0, 725.0)];
+    let mut same = 0;
+    for i in 0..5 {
+        let now = screen::capture().ok_or_else(|| anyhow::anyhow!("截图失败"))?;
+        if spots.iter().all(|s| frame::patch_matches(&before, &now, s)) {
+            same += 1;
+        }
+        if i == 2 {
+            if let Ok(dir) = std::env::var("RUSKY_OVERLAY_DURING") {
+                std::fs::write(dir, frame::png(&now))?;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    println!("显示期间截图 5 次，标签、框、线所在位置和显示前判为相同：{same}/5（全相同说明浮层不进截图）");
+    std::thread::sleep(std::time::Duration::from_secs(seconds.saturating_sub(1)));
+    overlay::clear();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    println!("已收起：{}", if overlay::visible() { "否" } else { "是" });
     Ok(())
 }
 

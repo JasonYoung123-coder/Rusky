@@ -118,6 +118,13 @@ enum Cmd {
         #[arg(long)]
         save: Option<PathBuf>,
     },
+    /// 浮层自检：存一张合成预览，再真正显示几秒并检查它不进截图
+    Overlay {
+        #[arg(long, default_value_t = 4)]
+        seconds: u64,
+        #[arg(long)]
+        save: Option<PathBuf>,
+    },
     /// 测量 SendInput 调用耗时（只发原地鼠标移动，不改变任何东西）
     InputProbe {
         #[arg(long, default_value_t = 200)]
@@ -236,6 +243,10 @@ async fn main() -> Result<()> {
         Cmd::Screen { repeat, save } => exec::screen_probe(repeat, save)?,
         #[cfg(not(windows))]
         Cmd::Screen { .. } => anyhow::bail!("只支持 Windows"),
+        #[cfg(windows)]
+        Cmd::Overlay { seconds, save } => exec::overlay_probe(seconds, save)?,
+        #[cfg(not(windows))]
+        Cmd::Overlay { .. } => anyhow::bail!("只支持 Windows"),
     }
     Ok(())
 }

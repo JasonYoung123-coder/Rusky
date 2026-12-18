@@ -63,6 +63,12 @@ fn scroll(px: f64) -> Step {
 fn act(action: &str) -> Step {
     Step { action: action.into(), ..Default::default() }
 }
+fn numbers(what: &str) -> Step {
+    Step { action: "numbers".into(), text: Some(what.into()), ..Default::default() }
+}
+fn pick(n: u32) -> Step {
+    Step { action: "pick".into(), text: Some(n.to_string()), ..Default::default() }
+}
 fn open(name: &str) -> Step {
     Step { action: "open".into(), text: Some(name.into()), ..Default::default() }
 }
@@ -126,6 +132,10 @@ pub fn label(step: &Step) -> String {
         "double_click" => "在鼠标位置双击".into(),
         "right_click" => "在鼠标位置右键点击".into(),
         "open" => format!("打开{}", APPS.iter().find(|a| a.0 == text).map(|a| a.1).unwrap_or(text)),
+        "numbers" => if text == "show" { "显示编号".into() } else { "隐藏编号".into() },
+        "pick" => format!("点击编号 {text}"),
+        "label" => "标注文字".into(),
+        "point" => "指出控件".into(),
         other => other.into(),
     }
 }
@@ -289,6 +299,7 @@ const TRADITIONAL: &[(char, char)] = &[
     ('裡', '里'), ('裏', '里'), ('網', '网'), ('筆', '笔'), ('電', '电'), ('腦', '脑'), ('統', '统'), ('歷', '历'),
     ('郵', '邮'), ('話', '话'), ('剛', '刚'), ('尾', '尾'), ('貼', '贴'), ('劃', '划'), ('鈕', '钮'), ('單', '单'),
     ('繼', '继'), ('續', '续'), ('隻', '只'), ('這', '这'), ('畫', '画'), ('號', '号'), ('碼', '码'),
+    ('顯', '显'), ('編', '编'), ('隱', '隐'), ('標', '标'), ('註', '注'), ('鈕', '钮'),
 ];
 
 /// 去掉空白、句末标点、客套话，繁体转简体。"请帮我向下滚动一下吧。" → "向下滚动一下"
@@ -509,9 +520,99 @@ fn chinese(input: &str) -> Option<Step> {
     None
 }
 
+// ---------------- 编号、标注、指出（用浮层） ----------------
+
+const EN_NUMBERS: [&str; 20] = [
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen",
+    "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+];
+
+/// 1–48 的英文读法
+fn en_number(s: &str) -> Option<u32> {
+    if let Ok(n) = s.parse::<u32>() {
+        return Some(n);
+    }
+    let s = s.replace('-', " ");
+    if let Some(i) = EN_NUMBERS.iter().position(|w| *w == s) {
+        return Some(i as u32);
+    }
+    let tens = ["twenty", "thirty", "forty"];
+    let mut parts = s.split(' ');
+    let first = parts.next()?;
+    let t = tens.iter().position(|w| *w == first)? as u32 * 10 + 20;
+    match parts.next() {
+        None => Some(t),
+        Some(one) => EN_NUMBERS[1..10].iter().position(|w| *w == one).map(|i| t + i as u32 + 1).filter(|_| parts.next().is_none()),
+    }
+}
+
+/// 中文数字：一、十二、二十三、四十八，也认阿拉伯数字
+fn zh_number(s: &str) -> Option<u32> {
+    if let Ok(n) = s.parse::<u32>() {
+        return Some(n);
+    }
+    let digit = |c: char| "零一二三四五六七八九".chars().position(|d| d == c).map(|i| i as u32);
+    let chars: Vec<char> = s.chars().collect();
+    match chars.as_slice() {
+        [c] if *c == '十' => Some(10),
+        [c] => digit(*c),
+        ['十', one] => Some(10 + digit(*one)?),
+        [ten, '十'] => Some(digit(*ten)? * 10),
+        [ten, '十', one] => Some(digit(*ten)? * 10 + digit(*one)?),
+        _ => None,
+    }
+}
+
+/// 编号：显示、隐藏、点击编号 N。号码不对的返回 pick(0)，由调用方提示"没有这个编号"，绝不去猜
+fn number_command(input: &str) -> Option<Step> {
+    static ZH_PICK: LazyLock<Regex> = LazyLock::new(|| re(r"^点击编号\s*(.*)$"));
+    static EN_PICK: LazyLock<Regex> = LazyLock::new(|| re(r"^click (?:number )?(.+)$"));
+    let t = zh_tidy(input);
+    match t.as_str() {
+        "显示编号" | "show numbers" | "show the numbers" => return Some(numbers("show")),
+        "隐藏编号" | "hide numbers" | "hide the numbers" => return Some(numbers("hide")),
+        _ => {}
+    }
+    if let Some(c) = ZH_PICK.captures(&t) {
+        let n = zh_number(c[1].trim()).filter(|n| (1..=48).contains(n)).unwrap_or(0);
+        return Some(pick(n));
+    }
+    let en = spoken(input);
+    if let Some(c) = EN_PICK.captures(&en) {
+        if let Some(n) = en_number(&c[1]) {
+            return Some(pick(if (1..=48).contains(&n) { n } else { 0 }));
+        }
+        if en.starts_with("click number ") {
+            return Some(pick(0));
+        }
+    }
+    None
+}
+
+/// 标注：在屏幕中间偏上显示一段文字（和 Opensky 的 label 一样）
+fn label_command(input: &str) -> Option<Step> {
+    static ZH: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)^(?:请|帮我)?(?:标注|显示文字|显示标签)[：:，,\s]+(.+)$"));
+    static EN: LazyLock<Regex> = LazyLock::new(|| re(r"(?is)^label (.+)$"));
+    let raw = input.trim();
+    let c = ZH.captures(raw).or_else(|| EN.captures(raw))?;
+    let text = c[1].trim();
+    (!text.is_empty() && text.chars().count() <= 200)
+        .then(|| Step { action: "label".into(), x: Some(500.0), y: Some(400.0), text: Some(text.into()), ..Default::default() })
+}
+
+/// 指出某个控件："指出静音按钮"、"point to the Search button"（具体规则在 map::point_target）
+fn point_command(input: &str) -> Option<Step> {
+    let t = input.trim();
+    super::map::point_target(t, "auto").map(|_| Step { action: "point".into(), text: Some(t.into()), ..Default::default() })
+}
+
 /// 不看上下文的匹配：认不出返回 None
 pub fn local(input: &str) -> Option<Command> {
-    let step = chinese(input).or_else(|| english(input))?;
+    let step = number_command(input)
+        .or_else(|| label_command(input))
+        .or_else(|| point_command(input))
+        .or_else(|| chinese(input))
+        .or_else(|| english(input))?;
     Some(Command { label: label(&step), step })
 }
 
@@ -711,6 +812,31 @@ mod tests {
         for (name, ..) in APPS {
             assert!(open_target(name).is_some());
         }
+    }
+
+    #[test]
+    fn numbers_labels_and_pointing() {
+        assert_eq!(step("显示编号。"), Some(numbers("show")));
+        assert_eq!(step("顯示編號"), Some(numbers("show")));
+        assert_eq!(step("Show numbers"), Some(numbers("show")));
+        assert_eq!(step("隐藏编号"), Some(numbers("hide")));
+        for (input, n) in [
+            ("点击编号 2", 2), ("點擊編號二", 2), ("点击编号十二", 12), ("点击编号四十八", 48), ("点击编号 49", 0), ("点击编号", 0),
+            ("点击编号很多", 0), ("click 2", 2), ("Click number twenty-three", 23), ("click number fifty", 0), ("click forty eight", 48),
+        ] {
+            assert_eq!(step(input), Some(pick(n)), "{input}");
+        }
+        // 普通的点击不受影响
+        assert_eq!(step("click").map(|s| s.action), Some("click".into()));
+        assert_eq!(step("click the button"), None);
+        let l = step("标注：看这里").unwrap();
+        assert_eq!((l.action.as_str(), l.text.as_deref(), l.x, l.y), ("label", Some("看这里"), Some(500.0), Some(400.0)));
+        assert_eq!(step("label Hello").and_then(|s| s.text), Some("Hello".into()));
+        assert_eq!(step("标注一下").map(|s| s.action), None);
+        assert_eq!(step("指出静音按钮").map(|s| s.action), Some("point".into()));
+        assert_eq!(step("Point to the Search button.").map(|s| s.action), Some("point".into()));
+        assert_eq!(step("指出静音按钮然后点击"), None);
+        assert_eq!(local("点击编号三").unwrap().label, "点击编号 3");
     }
 
     #[test]

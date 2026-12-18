@@ -19,6 +19,11 @@ pub struct Step {
     pub y: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dy: Option<f64>,
+    /// 框和线的大小（0–1000）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// 模型自己声明的后果：none / pay / delete / run / send / move / agree
