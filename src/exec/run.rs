@@ -19,7 +19,7 @@ use super::guard::{Guard, GuardError, Proposal, ReviewMode, Signal};
 use super::map::Bounds;
 use super::safety::Step;
 use super::takeover::{self, Pause, Point};
-use super::{keys, native, screen, Desktop};
+use super::{commands, keys, native, screen, Desktop};
 use crate::voice::Emit;
 
 pub const ANSWER_WAIT: Duration = Duration::from_secs(24);
@@ -39,6 +39,9 @@ pub struct RunParams {
     /// 保存的工作流：不管 mode 是什么都要问
     #[serde(default)]
     pub require_review: bool,
+    /// 即时指令：成功的滚动会记下方向，供"再滚动一点"接着用
+    #[serde(default)]
+    pub instant: bool,
 }
 
 /// 只接受这几种动作，坐标是主显示器画面上的 0–1000
@@ -70,6 +73,11 @@ pub fn validate(steps: &[Step]) -> Result<()> {
             "scroll" => {
                 if !s.dy.is_some_and(|d| d.is_finite() && d != 0.0 && d.abs() <= 20.0) {
                     bail!("第 {n} 步滚动的格数要在 -20–20 之间且不为 0");
+                }
+            }
+            "open" => {
+                if commands::open_target(text).is_none() {
+                    bail!("第 {n} 步：不能打开 {text}");
                 }
             }
             "wait" => {}
@@ -195,6 +203,13 @@ fn step(g: &mut Guard<Desktop>, s: &Step, more: bool, bounds: Bounds, require_re
             hands_off(false)?;
             native::scroll((s.dy.unwrap_or(0.0) * 120.0).round() as i32).map_err(failed)?;
         }
+        "open" => {
+            hands_off(false)?;
+            let (target, args) = commands::open_target(text).ok_or(GuardError::TargetChanged)?;
+            native::open(target, args).map_err(failed)?;
+            // 程序窗口出来要一会儿，等一下再看画面
+            sleep(700);
+        }
         _ => {
             sleep(400);
             return Ok(String::new());
@@ -226,6 +241,8 @@ pub fn run(params: RunParams, emit: Emit) -> Value {
         }
     }
     let _clear = Clear;
+    // 任何新任务都让"再滚动一点"作废，只有即时滚动成功后才重新记下方向
+    commands::reset();
     let Some(bounds) = screen::display_bounds() else {
         return json!({ "ok": false, "done": 0, "error": "读不到主显示器" });
     };
@@ -248,6 +265,9 @@ pub fn run(params: RunParams, emit: Emit) -> Value {
                 return json!({ "ok": false, "done": i, "skipped": total - i, "error": error, "feedback": feedback, "cancelled": cancelled });
             }
         }
+    }
+    if params.instant && total == 1 && feedback.len() == 1 {
+        commands::completed(&params.steps[0]);
     }
     json!({ "ok": true, "done": feedback.len(), "skipped": total - feedback.len(), "feedback": feedback, "unverified": g.unverified })
 }
@@ -274,6 +294,8 @@ mod tests {
         assert!(validate(&[Step { text: Some("你好".into()), ..s("type") }]).is_ok());
         assert!(validate(&[Step { dy: Some(0.0), ..s("scroll") }]).is_err());
         assert!(validate(&[Step { dy: Some(-3.0), ..s("scroll") }]).is_ok());
+        assert!(validate(&[Step { text: Some("calculator".into()), ..s("open") }]).is_ok());
+        assert!(validate(&[Step { text: Some("cmd.exe".into()), ..s("open") }]).is_err());
         for bad in ["open", "record", "copy_region", "drag", ""] {
             assert!(validate(&[s(bad)]).is_err(), "{bad}");
         }

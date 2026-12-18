@@ -184,6 +184,11 @@ async fn compare_whisper(url: &str, pcm: &[i16]) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // 截图、控件坐标、鼠标位置统一用物理像素：屏幕开了缩放时，没声明的话鼠标会按缩放后的坐标走，和截图对不上
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Serve { port, data_dir } => service::serve(port, data_dir).await?,

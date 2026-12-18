@@ -117,6 +117,22 @@ pub fn click(right: bool, count: u32) -> Result<()> {
     Ok(())
 }
 
+/// 打开固定名单里的程序或文件夹（目标和参数来自 commands::APPS，不接受任意路径）
+pub fn open(target: &str, args: &str) -> Result<()> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let file = HSTRING::from(target);
+    let params = HSTRING::from(args);
+    let r = unsafe {
+        ShellExecuteW(None, windows::core::w!("open"), &file, if args.is_empty() { PCWSTR::null() } else { PCWSTR(params.as_ptr()) }, PCWSTR::null(), SW_SHOWNORMAL)
+    };
+    if r.0 as isize <= 32 {
+        bail!("没能打开 {target}");
+    }
+    Ok(())
+}
+
 /// 滚轮：dy 为正向下
 pub fn scroll(dy: i32) -> Result<()> {
     send(&[mouse(MOUSEEVENTF_WHEEL, -dy)])

@@ -3,10 +3,11 @@
 //! 安全规则与控件读取的设计移植自 Opensky（MIT，Copyright (c) 2026 Saad Kamal and Opensky contributors），
 //! 原版用 PowerShell + .NET UIA 和 Node FFI，这里换成原生 Rust。
 //!
-//! 目前对外只开放只读能力（前台程序、控件快照）。会改变桌面状态的动作要等安全门控状态机和
-//! megaMaster 的审批面板接好以后，经过逐步确认才会开放。
+//! 会改变桌面状态的动作只经 desktop.run 执行：每一步过安全门控，需要确认的问 megaMaster 的审批小窗。
+//! 即时指令（commands.rs）只负责把一句话认成一步动作，执行走同一条路。
 
 // 规则和输入驱动的大部分函数由下一步的安全门控状态机调用，现在只有测试和只读接口在用
+pub mod commands;
 #[allow(dead_code)]
 pub mod frame;
 #[allow(dead_code)]
@@ -48,6 +49,34 @@ pub fn run_desktop(params: Value, emit: crate::voice::Emit) -> anyhow::Result<Va
         let _ = (params, emit);
         anyhow::bail!("只支持 Windows")
     }
+}
+
+/// 即时指令：一句话（语音识别结果或打字）是不是固定说法。
+/// 命中返回 { step, label }，step 可以直接交给 desktop.run；在鼠标位置点击会换算成主显示器上的 0–1000 坐标。
+/// 认不出返回 { step: null }
+pub fn command_match(params: &Value) -> anyhow::Result<Value> {
+    let text = params.get("text").and_then(Value::as_str).unwrap_or("");
+    if text.chars().count() > 2000 {
+        return Ok(json!({ "step": null }));
+    }
+    let Some(mut c) = commands::matches(text) else { return Ok(json!({ "step": null })) };
+    if c.step.is_click() && c.step.x.is_none() {
+        #[cfg(windows)]
+        {
+            let (Some(p), Some(d)) = (native::cursor(), screen::display_bounds()) else {
+                return Ok(json!({ "step": null, "label": c.label, "error": "读不到鼠标位置" }));
+            };
+            let (x, y) = ((p.x - d.x) * 1000.0 / d.width, (p.y - d.y) * 1000.0 / d.height);
+            if !(0.0..1000.0).contains(&x) || !(0.0..1000.0).contains(&y) {
+                return Ok(json!({ "step": null, "label": c.label, "error": "鼠标不在主显示器上" }));
+            }
+            c.step.x = Some(x);
+            c.step.y = Some(y);
+        }
+        #[cfg(not(windows))]
+        return Ok(json!({ "step": null, "label": c.label, "error": "只支持 Windows" }));
+    }
+    Ok(json!({ "step": c.step, "label": c.label }))
 }
 
 /// 审批面板的回答

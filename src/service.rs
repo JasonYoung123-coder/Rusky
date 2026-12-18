@@ -243,6 +243,7 @@ fn call(st: &Arc<State>, method: &str, params: Value) -> Result<Value> {
         "desktop.run" => crate::exec::run_desktop(params, st.emit.clone()),
         "desktop.answer" => crate::exec::answer(&params),
         "desktop.cancel" => Ok(crate::exec::cancel()),
+        "desktop.match" => crate::exec::command_match(&params),
         "ping" => Ok(json!("pong")),
         other => Err(anyhow!("未知方法：{other}")),
     }
