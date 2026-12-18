@@ -10,7 +10,8 @@ Rusky 是一个用 Rust 写的 Windows 桌面语音输入与桌面执行引擎�
 |---|---|---|
 | 第 0 阶段 | 技术验证：豆包流式识别、麦克风采集、控件树读取（UIA）、SendInput 测速 | 已完成，结果见下文 |
 | 第 1 阶段 | 语音输入服务：按住说话热键、豆包流式识别、本地 Whisper 备用、密钥加密保存 | 已完成，已接入 megaMaster |
-| 第 2、3 阶段 | 用语音发起桌面任务（读控件树、点击、输入） | 未开始 |
+| 第 2 阶段 | Rust 执行层：控件快照、安全规则、键鼠输入、人工接管检测、安全门控、审批 | 进行中：底层能力和安全规则已完成，安全门控状态机与审批待做 |
+| 第 3 阶段 | 模型编排：规划循环、MCP 桌面工具、用语音发起桌面任务 | 未开始 |
 
 只支持 Windows（热键、DPAPI、UIA 都是 Windows API）。
 
@@ -21,12 +22,34 @@ Rusky 是一个用 Rust 写的 Windows 桌面语音输入与桌面执行引擎�
 - **监听与认证**：只监听 127.0.0.1，端口随机。宿主通过环境变量 `RUSKY_TOKEN` 传入令牌（至少 16 个字符），连接时 URL 必须带上 `?token=<令牌>`；请求带有 Origin 头的连接一律拒绝，网页无法连进来。
 - **启动握手**：准备好后在标准输出打印一行 `RUSKY_READY {"port":..,"version":..}`。
 - **协议**：在 WebSocket 上走 JSON-RPC 2.0。
-  - 方法：`status`、`config.set`、`key.set`、`key.clear`、`voice.start`、`voice.stop`、`voice.cancel`、`ping`。
+  - 方法：`status`、`config.set`、`key.set`、`key.clear`、`voice.start`、`voice.stop`、`voice.cancel`、`desktop.front`、`desktop.snapshot`、`ping`。
   - 通知：`voice.state`、`voice.level`、`voice.partial`、`voice.final`、`voice.canceled`。
 - **按住说话热键**：用低级键盘钩子实现，默认是右 Ctrl，可选右 Alt、F8–F10、Scroll Lock、Pause。按住期间如果按了别的键，就当作快捷键，这一段不录音；短于 300 毫秒的也不算；程序注入的按键会被忽略。
 - **识别**：录音和连接豆包同时进行，连上之前的音频先缓存，不丢开头。豆包没配密钥、连不上或出错时，把整段录音交给本机的 whisper.cpp 服务（`whisper-server`）再识别一次。
 - **密钥保存**：用 Windows DPAPI 加密后存为 `<数据目录>/voice-key.bin`，只有本机当前用户能解开；密钥不会通过接口返回。也可以改用环境变量（见下文）。
 - **自动退出**：宿主退出后，Rusky 的标准输入会关闭，Rusky 随之退出，不留孤儿进程。
+
+## 桌面执行层（第 2 阶段，进行中）
+
+代码在 `src/exec/`。安全规则和控件读取规则移植自 [Opensky](https://github.com/saadkamal/opensky)（MIT，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)），原版用 PowerShell + .NET UIA 和 Node FFI，这里换成原生 Rust。
+
+| 模块 | 作用 |
+|---|---|
+| `controls.rs` | 前台窗口的可点控件：只读按钮、链接、复选框、标签页、单选框、菜单项、开关；输入框、下拉框、密码框、屏幕外和禁用的控件不读。最多 96 个控件、512 个节点、600 毫秒。控件中心必须真能命中它自己。按钮用原生 Invoke 按下，按之前重新核对窗口和控件都没变 |
+| `map.rs` | 把快照换成给模型看的地图：只有角色、名字和窗口内 0–1000 坐标，原始令牌留在本机；"指出某某按钮"在本机直接处理 |
+| `safety.rs` | 控件名过滤（邮箱、网址、令牌、密码字样、长数字一律去掉）；动作风险分级（付款、删除、执行命令、发送、录制、移动、授权）；哪些动作必须确认；没看到效果就不准重复 |
+| `takeover.rs` | 人一碰键盘鼠标就让路：检测正在打字、等确认快捷键松开、鼠标漂移容差、点击前精确对准、逐字输入并在每个字前检查前台窗口 |
+| `keys.rs` / `native.rs` | 快捷键别名归一与校验、SendInput 键鼠输入（导航键带扩展标志）、前台程序识别 |
+
+目前对外只开放只读的 `desktop.front` 和 `desktop.snapshot`，返回的控件只有名字、角色和坐标，不含令牌。会改变桌面状态的动作要等安全门控状态机和 megaMaster 的审批面板做好后才开放。
+
+**实测（2026-12-18，200% 缩放）**：在一个带 5 个按钮、1 个复选框和 1 个输入框的测试窗口上，带邮箱的按钮和输入框都被排除，"删除文件"和"发送"标为需确认。
+
+| 读取方式 | 每次耗时 |
+|---|---|
+| Opensky 原版（每次启动 PowerShell 并编译 C#） | 444–639 ms |
+| Rusky 命令行（每次新进程，含冷启动） | 74–82 ms |
+| Rusky 服务内（常驻，第二次起） | 约 47 ms |
 
 ## 与 megaMaster 配合
 
@@ -63,6 +86,7 @@ cargo test
 | `rusky asr-eval <目录> --out reports/eval.md` | 批量评测：每个 `a.wav` 配一个 `a.txt` 参考文本，输出字错误率与时延分位数 |
 | `rusky uia-probe [--window 标题] --powershell` | 读取窗口控件树并计时，同时跑 Opensky 式 PowerShell 对照组；不给 `--window` 时 3 秒后读前台窗口 |
 | `rusky input-probe` | 测 SendInput 耗时（只发原地鼠标移动） |
+| `rusky controls [--delay 3]` | 读前台窗口的可点控件，打印给模型看的控件地图、需确认的按钮和耗时（只读） |
 
 所有识别命令都可以加 `--whisper http://127.0.0.1:8178/inference`，同时用本地 whisper.cpp 识别一遍作对照。
 
@@ -107,7 +131,9 @@ cargo test
 - 密钥只从环境变量读取，日志里不会打印。
 - 连接豆包时不读取 `HTTPS_PROXY`，直接连国内服务器。
 - 读取控件树时，密码框的名称一律隐去。
+- 执行层只读可点控件的名字，不读输入框内容；带邮箱、网址、令牌、长数字的名字不交给模型。
+- 判断一个动作要不要确认只依据本机事实；模型声明的后果只能让它多问，不能让它少问。
 
 ## 许可
 
-MIT，见 [LICENSE](LICENSE)。
+MIT，见 [LICENSE](LICENSE)。移植自 Opensky 的部分保留其 MIT 版权声明，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

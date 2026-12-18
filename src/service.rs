@@ -218,6 +218,8 @@ fn call(st: &Arc<State>, method: &str, params: Value) -> Result<Value> {
         }
         "voice.stop" => Ok(json!({ "stopped": st.voice.stop(None) })),
         "voice.cancel" => Ok(json!({ "canceled": st.voice.cancel(None) })),
+        "desktop.front" => Ok(crate::exec::front()),
+        "desktop.snapshot" => Ok(crate::exec::snapshot()),
         "ping" => Ok(json!("pong")),
         other => Err(anyhow!("未知方法：{other}")),
     }

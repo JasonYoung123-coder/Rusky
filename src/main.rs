@@ -1,6 +1,7 @@
 //! Rusky：用 Rust 写的桌面语音输入与桌面执行引擎（megaMaster 的侧车进程）
 //!
-//! `rusky serve` 是给 megaMaster Core 用的服务模式（采音、热键、豆包识别）。
+//! `rusky serve` 是给 megaMaster Core 用的服务模式（采音、热键、豆包识别、只读的桌面控件快照）。
+//! `exec` 是第 2 阶段的桌面执行层：安全规则、控件快照、键鼠输入。
 //! 其余子命令是第 0 阶段留下的技术验证工具，用来回答三个问题：
 //! 1. 豆包流式识别在我们的网络和口音下，首字/尾字时延和字错误率是多少，比本地 Whisper 好多少；
 //! 2. Rust 原生 UI Automation 比 Opensky 的 PowerShell 方案快多少；
@@ -10,6 +11,7 @@ mod asr;
 mod audio;
 mod desktop;
 mod doubao;
+mod exec;
 mod hotkey;
 mod keystore;
 mod metrics;
@@ -99,6 +101,14 @@ enum Cmd {
         /// 同时运行 PowerShell + .NET UIA 对照组
         #[arg(long)]
         powershell: bool,
+    },
+    /// 读前台窗口的可点控件（第 2 阶段执行层，只读），打印给模型看的控件地图和耗时
+    Controls {
+        /// 等待几秒再读取，用来切换到目标窗口
+        #[arg(long, default_value_t = 3)]
+        delay: u64,
+        #[arg(long, default_value_t = 3)]
+        repeat: usize,
     },
     /// 测量 SendInput 调用耗时（只发原地鼠标移动，不改变任何东西）
     InputProbe {
@@ -205,6 +215,10 @@ async fn main() -> Result<()> {
             desktop::uia_probe(desktop::UiaArgs { delay_secs: delay, window, repeat, print, powershell })?;
         }
         Cmd::InputProbe { repeat } => desktop::input_probe(repeat)?,
+        #[cfg(windows)]
+        Cmd::Controls { delay, repeat } => exec::controls_probe(delay, repeat)?,
+        #[cfg(not(windows))]
+        Cmd::Controls { .. } => anyhow::bail!("只支持 Windows"),
     }
     Ok(())
 }
