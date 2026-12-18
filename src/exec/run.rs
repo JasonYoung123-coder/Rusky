@@ -1,0 +1,313 @@
+//! 桌面任务执行器：按步执行，每一步都经过安全门控；需要确认时把问题推给 megaMaster 的审批面板，等人回答。
+//!
+//! - 同一时间只跑一个任务；`desktop.cancel`（面板上的"停止"）立刻作废正在等的问题和后面的步骤
+//! - 问题 24 秒没人回答就当作不允许
+//! - 只认 megaMaster 转来的回答；回答对不上正在等的问题就丢掉
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::frame::{base64, crop, png, region};
+use super::guard::{Guard, GuardError, Proposal, ReviewMode, Signal};
+use super::map::Bounds;
+use super::safety::Step;
+use super::takeover::{self, Pause, Point};
+use super::{keys, native, screen, Desktop};
+use crate::voice::Emit;
+
+pub const ANSWER_WAIT: Duration = Duration::from_secs(24);
+pub const MAX_STEPS: usize = 20;
+
+static CURRENT: Mutex<Option<Signal>> = Mutex::new(None);
+static PENDING: LazyLock<Mutex<HashMap<u64, mpsc::Sender<bool>>>> = LazyLock::new(Default::default);
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunParams {
+    pub steps: Vec<Step>,
+    /// all / clicks / matters / never，认不出的当作 all
+    #[serde(default)]
+    pub mode: String,
+    /// 保存的工作流：不管 mode 是什么都要问
+    #[serde(default)]
+    pub require_review: bool,
+}
+
+/// 只接受这几种动作，坐标是主显示器画面上的 0–1000
+pub fn validate(steps: &[Step]) -> Result<()> {
+    if steps.is_empty() || steps.len() > MAX_STEPS {
+        bail!("一次要给 1–{MAX_STEPS} 步");
+    }
+    for (i, s) in steps.iter().enumerate() {
+        let n = i + 1;
+        let inside = |v: Option<f64>| v.is_none_or(|v| v.is_finite() && (0.0..1000.0).contains(&v));
+        if !inside(s.x) || !inside(s.y) {
+            bail!("第 {n} 步的坐标要在 0–1000 之间");
+        }
+        let text = s.text.as_deref().unwrap_or("");
+        match s.action.as_str() {
+            "click" | "double_click" | "right_click" => {
+                if s.x.is_none() || s.y.is_none() {
+                    bail!("第 {n} 步点击缺少位置");
+                }
+            }
+            "press" => {
+                keys::parse_chord(text).map_err(|e| anyhow::anyhow!("第 {n} 步：{e}"))?;
+            }
+            "type" => {
+                if text.is_empty() || text.chars().count() > 2000 {
+                    bail!("第 {n} 步要输入的文字要在 1–2000 字之间");
+                }
+            }
+            "scroll" => {
+                if !s.dy.is_some_and(|d| d.is_finite() && d != 0.0 && d.abs() <= 20.0) {
+                    bail!("第 {n} 步滚动的格数要在 -20–20 之间且不为 0");
+                }
+            }
+            "wait" => {}
+            other => bail!("第 {n} 步：不支持的动作 {other}"),
+        }
+    }
+    Ok(())
+}
+
+/// 面板上的回答。找不到对应的问题（已超时、已取消）返回 false
+pub fn answer(id: u64, allow: bool) -> bool {
+    PENDING.lock().unwrap().get(&id).is_some_and(|tx| tx.send(allow).is_ok())
+}
+
+/// 停止正在执行的任务
+pub fn cancel() -> bool {
+    CURRENT.lock().unwrap().as_ref().map(|s| s.abort()).is_some()
+}
+
+/// 给审批面板的问题：动作、目标、风险、程序、要发出去的原话，点击还附上目标附近的截图和标记
+pub fn describe(id: u64, p: &Proposal) -> Value {
+    let mut v = json!({
+        "id": id,
+        "action": p.step.action,
+        "text": p.step.text,
+        "dy": p.step.dy,
+        "kind": p.kind,
+        "hand": p.hand,
+        "app": p.app,
+        "words": p.words,
+        "target": p.item.as_ref().map(|i| json!({ "name": i.name, "role": i.role })),
+        "waitMs": ANSWER_WAIT.as_millis() as u64,
+    });
+    if let (true, Some(sx), Some(sy)) = (p.step.is_click(), p.step.x, p.step.y) {
+        let f = &p.frame;
+        let (x, y, w, h) = region(f, &p.step);
+        let picture = crop(f, x, y, w, h);
+        let px = |v: f64, size: u32| ((v * size as f64 / 1000.0).round() as i64).min(size as i64 - 1);
+        let (mw, mh) = p.item.as_ref().map(|i| (i.w * f.width as f64 / 1000.0, i.h * f.height as f64 / 1000.0)).unwrap_or((0.0, 0.0));
+        v["picture"] = json!(format!("data:image/png;base64,{}", base64(&png(&picture))));
+        v["marker"] = json!({
+            "x": px(sx, f.width) - x as i64,
+            "y": px(sy, f.height) - y as i64,
+            "w": mw.round(),
+            "h": mh.round(),
+            "width": picture.width,
+            "height": picture.height,
+        });
+    }
+    v
+}
+
+fn ask(emit: &Emit, p: &Proposal) -> bool {
+    let id = NEXT.fetch_add(1, Ordering::SeqCst);
+    let (tx, rx) = mpsc::channel();
+    PENDING.lock().unwrap().insert(id, tx);
+    emit("desktop.proposal", describe(id, p));
+    let deadline = Instant::now() + ANSWER_WAIT;
+    let allowed = loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(a) => break a,
+            Err(RecvTimeoutError::Timeout) if !p.signal.aborted() && Instant::now() < deadline => {}
+            Err(_) => break false,
+        }
+    };
+    PENDING.lock().unwrap().remove(&id);
+    emit("desktop.closed", json!({ "id": id, "allowed": allowed }));
+    allowed
+}
+
+fn sleep(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+/// 人一按键就让路
+fn hands_off(_after_review: bool) -> Result<(), Pause> {
+    if takeover::typing(&native::held) {
+        Err(Pause::TookControl)
+    } else {
+        Ok(())
+    }
+}
+
+fn failed(e: anyhow::Error) -> GuardError {
+    GuardError::Takeover(Pause::Failed(e.to_string()))
+}
+
+fn step(g: &mut Guard<Desktop>, s: &Step, more: bool, bounds: Bounds, require_review: bool) -> Result<String, GuardError> {
+    // 按键必须发到确认之前的那个窗口
+    let target = matches!(s.action.as_str(), "type" | "press").then(native::foreground);
+    let same_window = || if target == Some(native::foreground()) { Ok(()) } else { Err(GuardError::TargetChanged) };
+    let before = g.before(s, &mut hands_off, require_review)?;
+    if before.pressed {
+        sleep(55);
+        return g.after(s, more);
+    }
+    let text = s.text.as_deref().unwrap_or("");
+    match s.action.as_str() {
+        "click" | "double_click" | "right_click" => {
+            let at = |v: f64, origin: f64, size: f64| origin + (v * size / 1000.0).round().min(size - 1.0);
+            let p = Point { x: at(s.x.unwrap_or(0.0), bounds.x, bounds.width), y: at(s.y.unwrap_or(0.0), bounds.y, bounds.height) };
+            native::move_to(p).map_err(failed)?;
+            sleep(15);
+            g.recheck(&before, s)?;
+            hands_off(false)?;
+            let now = native::cursor().ok_or(GuardError::Takeover(Pause::PointerMoved))?;
+            if takeover::moved_during_action(None, p, now) {
+                return Err(Pause::PointerMoved.into());
+            }
+            native::click(s.action == "right_click", if s.action == "double_click" { 2 } else { 1 }).map_err(failed)?;
+        }
+        "press" => {
+            same_window()?;
+            hands_off(false)?;
+            native::press(text).map_err(failed)?;
+        }
+        "type" => {
+            same_window()?;
+            takeover::type_text(text, &mut native::Typist, &mut || hands_off(false), &mut sleep, target)?;
+            g.wrote(text);
+        }
+        "scroll" => {
+            hands_off(false)?;
+            native::scroll((s.dy.unwrap_or(0.0) * 120.0).round() as i32).map_err(failed)?;
+        }
+        _ => {
+            sleep(400);
+            return Ok(String::new());
+        }
+    }
+    sleep(55);
+    g.after(s, more)
+}
+
+/// 执行一个桌面任务。结果里 `feedback` 是每一步给模型的反馈
+pub fn run(params: RunParams, emit: Emit) -> Value {
+    if let Err(e) = validate(&params.steps) {
+        return json!({ "ok": false, "done": 0, "error": e.to_string() });
+    }
+    let em = emit.clone();
+    let desktop = Desktop { approver: Box::new(move |p| ask(&em, p)), mode: ReviewMode::parse(&params.mode) };
+    let mut g = Guard::new(desktop);
+    {
+        let mut current = CURRENT.lock().unwrap();
+        if current.is_some() {
+            return json!({ "ok": false, "done": 0, "error": "已有桌面任务在执行" });
+        }
+        *current = Some(g.signal());
+    }
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            *CURRENT.lock().unwrap() = None;
+        }
+    }
+    let _clear = Clear;
+    let Some(bounds) = screen::display_bounds() else {
+        return json!({ "ok": false, "done": 0, "error": "读不到主显示器" });
+    };
+    g.observe(screen::capture().map(Arc::new), false);
+    let total = params.steps.len();
+    let mut feedback = Vec::new();
+    for (i, s) in params.steps.iter().enumerate() {
+        emit("desktop.step", json!({ "index": i, "total": total, "action": s.action }));
+        match step(&mut g, s, i + 1 < total, bounds, params.require_review) {
+            Ok(text) => {
+                feedback.push(text);
+                if g.unverified {
+                    break;
+                }
+            }
+            Err(e) => {
+                // 停止按钮会让正在等的问题以"不允许"结束，这里按停止报告
+                let error = if g.signal().aborted() { "已停止".to_string() } else { e.to_string() };
+                let cancelled = e == GuardError::Aborted || e == GuardError::Cancelled;
+                return json!({ "ok": false, "done": i, "skipped": total - i, "error": error, "feedback": feedback, "cancelled": cancelled });
+            }
+        }
+    }
+    json!({ "ok": true, "done": feedback.len(), "skipped": total - feedback.len(), "feedback": feedback, "unverified": g.unverified })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(action: &str) -> Step {
+        Step { action: action.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn only_known_well_formed_steps_run() {
+        assert!(validate(&[]).is_err());
+        assert!(validate(&vec![s("wait"); MAX_STEPS + 1]).is_err());
+        assert!(validate(&[s("click")]).is_err());
+        assert!(validate(&[Step { x: Some(500.0), y: Some(1000.0), ..s("click") }]).is_err());
+        assert!(validate(&[Step { x: Some(500.0), y: Some(f64::NAN), ..s("click") }]).is_err());
+        assert!(validate(&[Step { x: Some(0.0), y: Some(999.0), ..s("double_click") }]).is_ok());
+        assert!(validate(&[Step { text: Some("ctrl+".into()), ..s("press") }]).is_err());
+        assert!(validate(&[Step { text: Some("ctrl+shift+t".into()), ..s("press") }]).is_ok());
+        assert!(validate(&[s("type")]).is_err());
+        assert!(validate(&[Step { text: Some("你好".into()), ..s("type") }]).is_ok());
+        assert!(validate(&[Step { dy: Some(0.0), ..s("scroll") }]).is_err());
+        assert!(validate(&[Step { dy: Some(-3.0), ..s("scroll") }]).is_ok());
+        for bad in ["open", "record", "copy_region", "drag", ""] {
+            assert!(validate(&[s(bad)]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn answers_only_reach_a_question_that_is_waiting() {
+        assert!(!answer(987_654, true));
+        let (tx, rx) = mpsc::channel();
+        PENDING.lock().unwrap().insert(987_655, tx);
+        assert!(answer(987_655, false));
+        assert_eq!(rx.recv().unwrap(), false);
+        PENDING.lock().unwrap().remove(&987_655);
+        assert!(!answer(987_655, true));
+    }
+
+    #[test]
+    fn a_click_question_carries_a_picture_and_marker() {
+        use super::super::frame::solid;
+        let p = Proposal {
+            step: Step { x: Some(500.0), y: Some(500.0), ..s("click") },
+            item: None,
+            frame: Arc::new(solid(1000, 500, 128)),
+            kind: Some("unknown"),
+            app: None,
+            words: String::new(),
+            hand: true,
+            signal: Signal::default(),
+        };
+        let v = describe(7, &p);
+        assert!(v["picture"].as_str().unwrap().starts_with("data:image/png;base64,iVBORw0KGgo"));
+        assert_eq!(v["marker"], json!({ "x": 120, "y": 54, "w": 0.0, "h": 0.0, "width": 240, "height": 108 }));
+        let typed = describe(8, &Proposal { step: Step { text: Some("hi".into()), ..s("type") }, ..p });
+        assert!(typed.get("picture").is_none());
+        assert_eq!(typed["text"], "hi");
+    }
+}

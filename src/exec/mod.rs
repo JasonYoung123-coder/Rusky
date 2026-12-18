@@ -26,6 +26,8 @@ pub mod controls;
 #[cfg(windows)]
 pub mod native;
 #[cfg(windows)]
+pub mod run;
+#[cfg(windows)]
 #[allow(dead_code)]
 pub mod screen;
 
@@ -33,6 +35,47 @@ use serde_json::{json, Value};
 
 #[cfg(windows)]
 static ACCESS: controls::Access = controls::Access::new();
+
+/// 执行桌面任务（每一步过安全门控，需要确认时推 desktop.proposal 等人回答）
+pub fn run_desktop(params: Value, emit: crate::voice::Emit) -> anyhow::Result<Value> {
+    #[cfg(windows)]
+    {
+        let params: run::RunParams = serde_json::from_value(params).map_err(|e| anyhow::anyhow!("任务格式不对：{e}"))?;
+        Ok(run::run(params, emit))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (params, emit);
+        anyhow::bail!("只支持 Windows")
+    }
+}
+
+/// 审批面板的回答
+pub fn answer(params: &Value) -> anyhow::Result<Value> {
+    let id = params.get("id").and_then(Value::as_u64).ok_or_else(|| anyhow::anyhow!("缺少问题编号"))?;
+    let allow = params.get("allow").and_then(Value::as_bool).unwrap_or(false);
+    #[cfg(windows)]
+    {
+        Ok(json!({ "accepted": run::answer(id, allow) }))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, allow);
+        Ok(json!({ "accepted": false }))
+    }
+}
+
+/// 停止正在执行的桌面任务
+pub fn cancel() -> Value {
+    #[cfg(windows)]
+    {
+        json!({ "cancelled": run::cancel() })
+    }
+    #[cfg(not(windows))]
+    {
+        json!({ "cancelled": false })
+    }
+}
 
 /// 前台程序（只有可执行文件名）
 pub fn front() -> Value {

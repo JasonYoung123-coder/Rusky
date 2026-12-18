@@ -27,6 +27,7 @@ struct State {
     cfg: Mutex<VoiceConfig>,
     voice: Manager,
     events: broadcast::Sender<String>,
+    emit: Emit,
     hotkey_ok: Mutex<Option<String>>,
 }
 
@@ -45,8 +46,9 @@ pub async fn serve(port: u16, data_dir: PathBuf) -> Result<()> {
         token,
         data_dir,
         cfg: Mutex::new(VoiceConfig::default()),
-        voice: Manager::new(emit),
+        voice: Manager::new(emit.clone()),
         events,
+        emit,
         hotkey_ok: Mutex::new(None),
     });
 
@@ -123,29 +125,47 @@ async fn handle(stream: TcpStream, st: Arc<State>) -> Result<()> {
     let ws = tokio_tungstenite::accept_hdr_async(stream, check).await?;
     let (mut sink, mut source) = ws.split();
     let mut events = st.events.subscribe();
-    loop {
+    // 桌面任务要等人回答，期间这条连接还得收得到回答，所以放到后台跑，结果从这里发回
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let result = loop {
         tokio::select! {
             msg = source.next() => {
-                let Some(msg) = msg else { break };
-                match msg? {
+                let Some(msg) = msg else { break Ok(()) };
+                let msg = match msg { Ok(m) => m, Err(e) => break Err(e.into()) };
+                match msg {
+                    Message::Text(t) if long_running(&t) => {
+                        let (st, tx) = (st.clone(), reply_tx.clone());
+                        tokio::spawn(async move {
+                            if let Some(reply) = dispatch(&st, &t).await {
+                                let _ = tx.send(reply);
+                            }
+                        });
+                    }
                     Message::Text(t) => {
                         if let Some(reply) = dispatch(&st, &t).await {
                             sink.send(Message::Text(reply)).await?;
                         }
                     }
                     Message::Ping(p) => sink.send(Message::Pong(p)).await?,
-                    Message::Close(_) => break,
+                    Message::Close(_) => break Ok(()),
                     _ => {}
                 }
             }
+            Some(reply) = reply_rx.recv() => sink.send(Message::Text(reply)).await?,
             ev = events.recv() => match ev {
                 Ok(text) => sink.send(Message::Text(text)).await?,
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(_) => break,
+                Err(_) => break Ok(()),
             },
         }
-    }
-    Ok(())
+    };
+    // Core 断开了，没人能回答问题：停掉桌面任务
+    crate::exec::cancel();
+    result
+}
+
+fn long_running(text: &str) -> bool {
+    serde_json::from_str::<Value>(text).ok().and_then(|v| v.get("method").and_then(Value::as_str).map(|m| m == "desktop.run")).unwrap_or(false)
 }
 
 async fn dispatch(st: &Arc<State>, text: &str) -> Option<String> {
@@ -220,6 +240,9 @@ fn call(st: &Arc<State>, method: &str, params: Value) -> Result<Value> {
         "voice.cancel" => Ok(json!({ "canceled": st.voice.cancel(None) })),
         "desktop.front" => Ok(crate::exec::front()),
         "desktop.snapshot" => Ok(crate::exec::snapshot()),
+        "desktop.run" => crate::exec::run_desktop(params, st.emit.clone()),
+        "desktop.answer" => crate::exec::answer(&params),
+        "desktop.cancel" => Ok(crate::exec::cancel()),
         "ping" => Ok(json!("pong")),
         other => Err(anyhow!("未知方法：{other}")),
     }

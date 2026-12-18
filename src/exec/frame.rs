@@ -79,6 +79,64 @@ pub fn patch_matches(old: &Frame, current: &Frame, step: &Step) -> bool {
     true
 }
 
+/// 截一块区域（越界部分裁掉）
+pub fn crop(frame: &Frame, x: u32, y: u32, w: u32, h: u32) -> Frame {
+    let w = w.min(frame.width.saturating_sub(x));
+    let h = h.min(frame.height.saturating_sub(y));
+    let stride = frame.width as usize * 4;
+    let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+    for row in y..y + h {
+        let start = row as usize * stride + x as usize * 4;
+        bgra.extend_from_slice(&frame.bgra[start..start + w as usize * 4]);
+    }
+    Frame { width: w, height: h, bgra }
+}
+
+/// 编码成 PNG（RGB，无滤波），给审批面板看
+pub fn png(frame: &Frame) -> Vec<u8> {
+    use std::io::Write;
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&crc.sum().to_be_bytes());
+    }
+    let mut raw = Vec::with_capacity((frame.height * (frame.width * 3 + 1)) as usize);
+    for row in frame.bgra.chunks_exact(frame.width.max(1) as usize * 4).take(frame.height as usize) {
+        raw.push(0);
+        for p in row.chunks_exact(4) {
+            raw.extend_from_slice(&[p[2], p[1], p[0]]);
+        }
+    }
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    let _ = z.write_all(&raw);
+    let idat = z.finish().unwrap_or_default();
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&frame.width.to_be_bytes());
+    ihdr.extend_from_slice(&frame.height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &idat);
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+pub fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            s.push(if i <= c.len() { T[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    s
+}
+
 #[cfg(test)]
 pub fn solid(width: u32, height: u32, value: u8) -> Frame {
     Frame { width, height, bgra: [value, value, value, 255].repeat((width * height) as usize) }
@@ -138,6 +196,23 @@ mod tests {
         // 细微的颜色抖动不算变化
         let noisy = solid(1000, 500, 220);
         assert!(patch_matches(&old, &noisy, &step));
+    }
+
+    #[test]
+    fn crops_encode_as_valid_png() {
+        let mut f = solid(10, 6, 200);
+        f.bgra[0..4].copy_from_slice(&[10, 20, 30, 255]);
+        let c = crop(&f, 8, 4, 5, 5);
+        assert_eq!((c.width, c.height), (2, 2));
+        let p = png(&f);
+        assert_eq!(&p[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&p[12..16], b"IHDR");
+        assert_eq!(&p[p.len() - 8..p.len() - 4], b"IEND");
+        // IEND 的 CRC 是固定值
+        assert_eq!(&p[p.len() - 4..], &[0xAE, 0x42, 0x60, 0x82]);
+        assert_eq!(base64(b"Man"), "TWFu");
+        assert_eq!(base64(b"Ma"), "TWE=");
+        assert_eq!(base64(b"M"), "TQ==");
     }
 
     #[test]

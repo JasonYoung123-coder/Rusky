@@ -10,7 +10,7 @@ Rusky 是一个用 Rust 写的 Windows 桌面语音输入与桌面执行引擎�
 |---|---|---|
 | 第 0 阶段 | 技术验证：豆包流式识别、麦克风采集、控件树读取（UIA）、SendInput 测速 | 已完成，结果见下文 |
 | 第 1 阶段 | 语音输入服务：按住说话热键、豆包流式识别、本地 Whisper 备用、密钥加密保存 | 已完成，已接入 megaMaster |
-| 第 2 阶段 | Rust 执行层：控件快照、安全规则、键鼠输入、人工接管检测、安全门控、审批 | 进行中：底层能力、安全规则、安全门控状态机、截图比对已完成；megaMaster 审批面板、即时指令、原生浮层待做 |
+| 第 2 阶段 | Rust 执行层：控件快照、安全规则、键鼠输入、人工接管检测、安全门控、审批 | 进行中：底层能力、安全规则、安全门控、截图比对、任务执行与 megaMaster 审批面板已完成；即时指令、原生浮层待做 |
 | 第 3 阶段 | 模型编排：规划循环、MCP 桌面工具、用语音发起桌面任务 | 未开始 |
 
 只支持 Windows（热键、DPAPI、UIA 都是 Windows API）。
@@ -22,8 +22,9 @@ Rusky 是一个用 Rust 写的 Windows 桌面语音输入与桌面执行引擎�
 - **监听与认证**：只监听 127.0.0.1，端口随机。宿主通过环境变量 `RUSKY_TOKEN` 传入令牌（至少 16 个字符），连接时 URL 必须带上 `?token=<令牌>`；请求带有 Origin 头的连接一律拒绝，网页无法连进来。
 - **启动握手**：准备好后在标准输出打印一行 `RUSKY_READY {"port":..,"version":..}`。
 - **协议**：在 WebSocket 上走 JSON-RPC 2.0。
-  - 方法：`status`、`config.set`、`key.set`、`key.clear`、`voice.start`、`voice.stop`、`voice.cancel`、`desktop.front`、`desktop.snapshot`、`ping`。
-  - 通知：`voice.state`、`voice.level`、`voice.partial`、`voice.final`、`voice.canceled`。
+  - 方法：`status`、`config.set`、`key.set`、`key.clear`、`voice.start`、`voice.stop`、`voice.cancel`、`desktop.front`、`desktop.snapshot`、`desktop.run`、`desktop.answer`、`desktop.cancel`、`ping`。
+  - 通知：`voice.state`、`voice.level`、`voice.partial`、`voice.final`、`voice.canceled`、`desktop.proposal`、`desktop.closed`、`desktop.step`。
+  - `desktop.run` 要等人回答，在后台执行，期间同一连接照常处理其他请求；连接断开时正在执行的任务自动停止。
 - **按住说话热键**：用低级键盘钩子实现，默认是右 Ctrl，可选右 Alt、F8–F10、Scroll Lock、Pause。按住期间如果按了别的键，就当作快捷键，这一段不录音；短于 300 毫秒的也不算；程序注入的按键会被忽略。
 - **识别**：录音和连接豆包同时进行，连上之前的音频先缓存，不丢开头。豆包没配密钥、连不上或出错时，把整段录音交给本机的 whisper.cpp 服务（`whisper-server`）再识别一次。
 - **密钥保存**：用 Windows DPAPI 加密后存为 `<数据目录>/voice-key.bin`，只有本机当前用户能解开；密钥不会通过接口返回。也可以改用环境变量（见下文）。
@@ -41,9 +42,12 @@ Rusky 是一个用 Rust 写的 Windows 桌面语音输入与桌面执行引擎�
 | `takeover.rs` | 人一碰键盘鼠标就让路：检测正在打字、等确认快捷键松开、鼠标漂移容差、点击前精确对准、逐字输入并在每个字前检查前台窗口 |
 | `guard.rs` | 安全门控状态机：执行前找出点中的控件、没效果的动作不准重复、按风险决定问不问人；人答应后再核对前台程序、引用原话所在窗口、目标附近画面都没变才放行；正中按钮的点击改用原生 Invoke；执行后比对画面，没变就跳过这批剩下的动作、等新画面。取消开关可从任何线程触发 |
 | `frame.rs` / `screen.rs` | 截主显示器（物理像素，缩到长边 1440，与 Opensky 给模型的帧一致）；确认前后比对点击点周围 240×108 的区域，忽略光标闪烁和压缩噪点，新出现的按钮一定能发现 |
+| `run.rs` | 桌面任务执行器：校验步骤（点击、双击、右键、按键、输入、滚动、等待，最多 20 步），逐步过门控；需要确认时推 `desktop.proposal`（动作、目标、风险、程序、原话，点击附目标附近的 PNG 截图和标记），等 `desktop.answer`，24 秒没回答当作不允许；`desktop.cancel` 立刻停止 |
 | `keys.rs` / `native.rs` | 快捷键别名归一与校验、SendInput 键鼠输入（导航键带扩展标志）、前台程序识别 |
 
-目前对外只开放只读的 `desktop.front` 和 `desktop.snapshot`，返回的控件只有名字、角色和坐标，不含令牌。安全门控已经写好，但会改变桌面状态的动作要等 megaMaster 的审批面板接上以后才开放。
+只读的 `desktop.front`、`desktop.snapshot` 返回的控件只有名字、角色和坐标，不含令牌。会改变桌面状态的 `desktop.run` 由 megaMaster 调用：问题显示在 megaMaster 的审批小窗里（置顶、不抢焦点、截图里看不到），只有那个小窗能"允许"。
+
+**审批端到端实测（2026-12-18）**：隔离的 megaMaster 桌面版 + 测试窗口，用真实鼠标点击审批小窗。点"允许"前后前台进程不变（小窗没抢焦点），Rusky 随后原生按下"下一步"并认出画面变化；"删除文件"标为删除、需亲手确认，点"不允许"后没有按下；不带审批钥匙的"允许"被 megaMaster 拒绝；"停止"立刻结束任务。
 
 门控的真机测试需要先打开一个测试窗口（几个按钮，其中"下一步"按下会改字）并放到前台，然后手动运行 `cargo test live_guard -- --ignored --nocapture`。测试只允许按"下一步"，"删除文件"会被问询并拒绝。
 
