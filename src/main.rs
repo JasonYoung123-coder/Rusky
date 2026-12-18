@@ -109,6 +109,9 @@ enum Cmd {
         delay: u64,
         #[arg(long, default_value_t = 3)]
         repeat: usize,
+        /// 再用原生 Invoke 按下这个名字的按钮 repeat 次并计时（会真的按下，只对测试窗口用）
+        #[arg(long)]
+        press: Option<String>,
     },
     /// 截主显示器并计时，检查静止画面连续两帧是否一致（只读）
     Screen {
@@ -236,7 +239,7 @@ async fn main() -> Result<()> {
         }
         Cmd::InputProbe { repeat } => desktop::input_probe(repeat)?,
         #[cfg(windows)]
-        Cmd::Controls { delay, repeat } => exec::controls_probe(delay, repeat)?,
+        Cmd::Controls { delay, repeat, press } => exec::controls_probe(delay, repeat, press)?,
         #[cfg(not(windows))]
         Cmd::Controls { .. } => anyhow::bail!("只支持 Windows"),
         #[cfg(windows)]

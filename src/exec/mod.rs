@@ -180,7 +180,7 @@ pub fn snapshot() -> Value {
 
 /// 命令行：等几秒后读前台窗口，打印控件和耗时
 #[cfg(windows)]
-pub fn controls_probe(delay: u64, repeat: usize) -> anyhow::Result<()> {
+pub fn controls_probe(delay: u64, repeat: usize, press: Option<String>) -> anyhow::Result<()> {
     if delay > 0 {
         eprintln!("{delay} 秒后读取前台窗口，请切换到要测的应用窗口……");
         std::thread::sleep(std::time::Duration::from_secs(delay));
@@ -212,6 +212,25 @@ pub fn controls_probe(delay: u64, repeat: usize) -> anyhow::Result<()> {
     for i in &items {
         let cost = safety::named(Some(&i.name)).map(|k| format!("  ← 需确认：{k}")).unwrap_or_default();
         println!("  [{:>4},{:>4}] {:<8} {}{cost}", i.x, i.y, i.role, i.name);
+    }
+    if let Some(name) = press {
+        // 和 Opensky 的 press 同一件事：核对窗口和目标没变，再原生 Invoke
+        let mut times = Vec::new();
+        for _ in 0..repeat.max(1) {
+            let t = std::time::Instant::now();
+            let view = ACCESS.snapshot().ok_or_else(|| anyhow::anyhow!("读不到前台窗口的控件"))?;
+            let read = t.elapsed().as_secs_f64() * 1000.0;
+            let c = view.snapshot.controls.iter().find(|c| c.name == name).ok_or_else(|| anyhow::anyhow!("前台窗口里没有叫这个名字的按钮"))?;
+            let t2 = std::time::Instant::now();
+            let ok = ACCESS.press(&view.snapshot.window, c, || true);
+            let pressed = t2.elapsed().as_secs_f64() * 1000.0;
+            if !ok {
+                anyhow::bail!("没有按下");
+            }
+            times.push(format!("{read:.0}+{pressed:.1}"));
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        println!("按下「{name}」{} 次，每次 读控件树+核对并按下（毫秒）：{}", times.len(), times.join(" / "));
     }
     Ok(())
 }
