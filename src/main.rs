@@ -110,6 +110,14 @@ enum Cmd {
         #[arg(long, default_value_t = 3)]
         repeat: usize,
     },
+    /// 截主显示器并计时，检查静止画面连续两帧是否一致（只读）
+    Screen {
+        #[arg(long, default_value_t = 5)]
+        repeat: usize,
+        /// 把第一帧存成 BMP 便于核对
+        #[arg(long)]
+        save: Option<PathBuf>,
+    },
     /// 测量 SendInput 调用耗时（只发原地鼠标移动，不改变任何东西）
     InputProbe {
         #[arg(long, default_value_t = 200)]
@@ -219,6 +227,10 @@ async fn main() -> Result<()> {
         Cmd::Controls { delay, repeat } => exec::controls_probe(delay, repeat)?,
         #[cfg(not(windows))]
         Cmd::Controls { .. } => anyhow::bail!("只支持 Windows"),
+        #[cfg(windows)]
+        Cmd::Screen { repeat, save } => exec::screen_probe(repeat, save)?,
+        #[cfg(not(windows))]
+        Cmd::Screen { .. } => anyhow::bail!("只支持 Windows"),
     }
     Ok(())
 }

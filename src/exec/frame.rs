@@ -1,0 +1,151 @@
+//! 屏幕画面与"目标附近有没有变"的比对。
+//! 移植自 Opensky 的 app/controls/review.js 里的 patchMatches（MIT，Copyright (c) 2026 Saad Kamal and Opensky contributors）。
+//! 应用没有可读控件时，这是唯一能发现"按钮挪走了"的办法：比较确认前后同一块区域的像素。
+
+use super::safety::Step;
+
+/// 一帧画面：长边不超过 [`MAX_SIDE`] 的 BGRA 像素（与 Opensky 给模型的帧尺寸一致，比对阈值才对得上）
+#[derive(Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+pub const MAX_SIDE: u32 = 1440;
+
+impl std::fmt::Debug for Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Frame({}×{})", self.width, self.height)
+    }
+}
+
+impl Frame {
+    pub fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0 || self.bgra.len() < (self.width * self.height * 4) as usize
+    }
+}
+
+/// 缩放后的尺寸：长边不超过 1440
+pub fn scaled(width: u32, height: u32) -> (u32, u32) {
+    let scale = (MAX_SIDE as f64 / width.max(height).max(1) as f64).min(1.0);
+    (((width as f64 * scale).round() as u32).max(1), ((height as f64 * scale).round() as u32).max(1))
+}
+
+/// 要比对的区域 (x, y, w, h)：点击时是点击点周围 240×108，其他动作是整帧
+pub fn region(frame: &Frame, step: &Step) -> (u32, u32, u32, u32) {
+    let (width, height) = (frame.width, frame.height);
+    let (Some(sx), Some(sy)) = (step.x, step.y) else { return (0, 0, width, height) };
+    if !step.is_click() || !sx.is_finite() || !sy.is_finite() {
+        return (0, 0, width, height);
+    }
+    let (w, h) = (240.min(width), 108.min(height));
+    let place = |v: f64, size: u32, span: u32| -> u32 {
+        let start = (v * size as f64 / 1000.0 - span as f64 / 2.0).round().max(0.0) as u32;
+        start.min(size - span)
+    };
+    (place(sx, width, w), place(sy, height, h), w, h)
+}
+
+/// 确认前后，目标附近看起来还一样吗。忽略 JPEG 噪点和闪烁的光标，但不能放过一个新出现的按钮。
+pub fn patch_matches(old: &Frame, current: &Frame, step: &Step) -> bool {
+    if old.is_empty() || current.is_empty() {
+        return false;
+    }
+    if old == current {
+        return true;
+    }
+    if old.width != current.width || old.height != current.height {
+        return false;
+    }
+    let (x, y, w, h) = region(old, step);
+    let limit = 320.min(((w * h) as f64 * 0.003).ceil() as u32);
+    let stride = old.width as usize * 4;
+    let mut different = 0u32;
+    for row in y..y + h {
+        let start = row as usize * stride + x as usize * 4;
+        let a = &old.bgra[start..start + w as usize * 4];
+        let b = &current.bgra[start..start + w as usize * 4];
+        for (p, q) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+            let diff = p[0].abs_diff(q[0]) as u32 + p[1].abs_diff(q[1]) as u32 + p[2].abs_diff(q[2]) as u32;
+            if diff > 84 {
+                different += 1;
+                if different > limit {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+pub fn solid(width: u32, height: u32, value: u8) -> Frame {
+    Frame { width, height, bgra: [value, value, value, 255].repeat((width * height) as usize) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn click(x: f64, y: f64) -> Step {
+        Step { action: "click".into(), x: Some(x), y: Some(y), ..Default::default() }
+    }
+    fn paint(f: &mut Frame, x0: u32, y0: u32, w: u32, h: u32, value: u8) {
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                let i = ((y * f.width + x) * 4) as usize;
+                f.bgra[i..i + 3].fill(value);
+            }
+        }
+    }
+
+    #[test]
+    fn frames_fit_the_model_size() {
+        assert_eq!(scaled(3840, 2160), (1440, 810));
+        assert_eq!(scaled(1280, 720), (1280, 720));
+        assert_eq!(scaled(1080, 1920), (810, 1440));
+    }
+
+    #[test]
+    fn a_click_compares_only_the_patch_around_it() {
+        let old = solid(1000, 500, 200);
+        let r = region(&old, &click(500.0, 500.0));
+        assert_eq!(r, (380, 196, 240, 108));
+        // 贴边时区域收在画面里
+        assert_eq!(region(&old, &click(0.0, 999.0)), (0, 392, 240, 108));
+        assert_eq!(region(&old, &Step { action: "type".into(), ..Default::default() }), (0, 0, 1000, 500));
+        assert_eq!(region(&old, &Step { action: "click".into(), ..Default::default() }), (0, 0, 1000, 500));
+
+        // 远处变化（时钟）不影响点击比对
+        let mut far = old.clone();
+        paint(&mut far, 900, 450, 60, 30, 0);
+        assert!(patch_matches(&old, &far, &click(500.0, 500.0)));
+        // 但整帧比对时看得见
+        assert!(!patch_matches(&old, &far, &Step { action: "press".into(), text: Some("enter".into()), ..Default::default() }));
+    }
+
+    #[test]
+    fn a_blinking_caret_passes_but_a_new_button_does_not() {
+        let old = solid(1000, 500, 200);
+        let step = click(500.0, 500.0);
+        let mut caret = old.clone();
+        paint(&mut caret, 500, 240, 2, 30, 0); // 60 像素 < 240×108×0.3% = 78
+        assert!(patch_matches(&old, &caret, &step));
+        let mut button = old.clone();
+        paint(&mut button, 450, 230, 100, 40, 40);
+        assert!(!patch_matches(&old, &button, &step));
+        // 细微的颜色抖动不算变化
+        let noisy = solid(1000, 500, 220);
+        assert!(patch_matches(&old, &noisy, &step));
+    }
+
+    #[test]
+    fn missing_or_resized_frames_never_match() {
+        let old = solid(100, 50, 1);
+        assert!(patch_matches(&old, &old.clone(), &click(5.0, 5.0)));
+        assert!(!patch_matches(&old, &solid(100, 51, 1), &click(5.0, 5.0)));
+        let empty = Frame { width: 0, height: 0, bgra: vec![] };
+        assert!(!patch_matches(&empty, &empty, &click(5.0, 5.0)));
+    }
+}
