@@ -261,28 +261,66 @@ fn step(g: &mut Guard<Desktop>, s: &Step, more: bool, bounds: Bounds, require_re
     g.after(s, more)
 }
 
+/// 正在执行的任务的登记。离开作用域时撤销
+pub(super) struct Running;
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        *CURRENT.lock().unwrap() = None;
+    }
+}
+
+/// 同一时间只能有一个任务（步骤任务和规划任务都算）
+pub(super) fn register(signal: Signal) -> Option<Running> {
+    let mut current = CURRENT.lock().unwrap();
+    if current.is_some() {
+        return None;
+    }
+    *current = Some(signal);
+    Some(Running)
+}
+
+/// 真实桌面：要确认的动作推给 megaMaster 的审批面板
+pub(super) fn desktop(mode: &str, emit: &Emit) -> Desktop {
+    let em = emit.clone();
+    Desktop { approver: Box::new(move |p| ask(&em, p)), mode: ReviewMode::parse(mode) }
+}
+
+/// 执行一批步骤，返回每一步给模型的反馈；画面没变（unverified）时跳过这批剩下的。
+/// 出错时返回已完成的步数和错误
+pub(super) fn batch(g: &mut Guard<Desktop>, steps: &[Step], bounds: Bounds, require_review: bool, marks: &mut Vec<Mark>, emit: &Emit) -> Result<Vec<String>, (usize, GuardError)> {
+    let total = steps.len();
+    let mut feedback = Vec::new();
+    for (i, s) in steps.iter().enumerate() {
+        emit("desktop.step", json!({ "index": i, "total": total, "action": s.action }));
+        match step(g, s, i + 1 < total, bounds, require_review, marks) {
+            Ok(text) => {
+                feedback.push(text);
+                if g.unverified {
+                    break;
+                }
+            }
+            Err(e) => return Err((i, e)),
+        }
+    }
+    Ok(feedback)
+}
+
+/// 出错时报给 megaMaster 的话：停止按钮会让正在等的问题以"不允许"结束，这里按停止报告
+pub(super) fn failure(g: &Guard<Desktop>, e: &GuardError) -> (String, bool) {
+    let error = if g.signal().aborted() { "已停止".to_string() } else { e.to_string() };
+    (error, *e == GuardError::Aborted || *e == GuardError::Cancelled || g.signal().aborted())
+}
+
 /// 执行一个桌面任务。结果里 `feedback` 是每一步给模型的反馈
 pub fn run(params: RunParams, emit: Emit) -> Value {
     if let Err(e) = validate(&params.steps) {
         return json!({ "ok": false, "done": 0, "error": e.to_string() });
     }
-    let em = emit.clone();
-    let desktop = Desktop { approver: Box::new(move |p| ask(&em, p)), mode: ReviewMode::parse(&params.mode) };
-    let mut g = Guard::new(desktop);
-    {
-        let mut current = CURRENT.lock().unwrap();
-        if current.is_some() {
-            return json!({ "ok": false, "done": 0, "error": "已有桌面任务在执行" });
-        }
-        *current = Some(g.signal());
-    }
-    struct Clear;
-    impl Drop for Clear {
-        fn drop(&mut self) {
-            *CURRENT.lock().unwrap() = None;
-        }
-    }
-    let _clear = Clear;
+    let mut g = Guard::new(desktop(&params.mode, &emit));
+    let Some(_running) = register(g.signal()) else {
+        return json!({ "ok": false, "done": 0, "error": "已有桌面任务在执行" });
+    };
     // 任何新任务都让"再滚动一点"作废，只有即时滚动成功后才重新记下方向
     commands::reset();
     let Some(bounds) = screen::display_bounds() else {
@@ -290,25 +328,14 @@ pub fn run(params: RunParams, emit: Emit) -> Value {
     };
     g.observe(screen::capture().map(Arc::new), false);
     let total = params.steps.len();
-    let mut feedback = Vec::new();
     let mut marks = Vec::new();
-    for (i, s) in params.steps.iter().enumerate() {
-        emit("desktop.step", json!({ "index": i, "total": total, "action": s.action }));
-        match step(&mut g, s, i + 1 < total, bounds, params.require_review, &mut marks) {
-            Ok(text) => {
-                feedback.push(text);
-                if g.unverified {
-                    break;
-                }
-            }
-            Err(e) => {
-                // 停止按钮会让正在等的问题以"不允许"结束，这里按停止报告
-                let error = if g.signal().aborted() { "已停止".to_string() } else { e.to_string() };
-                let cancelled = e == GuardError::Aborted || e == GuardError::Cancelled;
-                return json!({ "ok": false, "done": i, "skipped": total - i, "error": error, "feedback": feedback, "cancelled": cancelled });
-            }
+    let feedback = match batch(&mut g, &params.steps, bounds, params.require_review, &mut marks, &emit) {
+        Ok(f) => f,
+        Err((i, e)) => {
+            let (error, cancelled) = failure(&g, &e);
+            return json!({ "ok": false, "done": i, "skipped": total - i, "error": error, "cancelled": cancelled });
         }
-    }
+    };
     if params.instant && total == 1 && feedback.len() == 1 {
         commands::completed(&params.steps[0]);
     }

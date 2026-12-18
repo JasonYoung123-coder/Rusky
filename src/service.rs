@@ -165,7 +165,7 @@ async fn handle(stream: TcpStream, st: Arc<State>) -> Result<()> {
 }
 
 fn long_running(text: &str) -> bool {
-    serde_json::from_str::<Value>(text).ok().and_then(|v| v.get("method").and_then(Value::as_str).map(|m| m == "desktop.run")).unwrap_or(false)
+    serde_json::from_str::<Value>(text).ok().and_then(|v| v.get("method").and_then(Value::as_str).map(|m| m == "desktop.run" || m == "desktop.task")).unwrap_or(false)
 }
 
 async fn dispatch(st: &Arc<State>, text: &str) -> Option<String> {
@@ -192,6 +192,7 @@ fn status(st: &State) -> Value {
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "keySource": key_source,
+        "modelKeys": keystore::model::saved(&st.data_dir),
         "config": cfg,
         "active": st.voice.current().map(|(id, source)| json!({ "id": id, "source": source })),
         "hotkeyError": st.hotkey_ok.lock().unwrap().clone(),
@@ -241,6 +242,19 @@ fn call(st: &Arc<State>, method: &str, params: Value) -> Result<Value> {
         "desktop.front" => Ok(crate::exec::front()),
         "desktop.snapshot" => Ok(crate::exec::snapshot()),
         "desktop.run" => crate::exec::run_desktop(params, st.emit.clone()),
+        "desktop.task" => crate::exec::run_task(params, st.emit.clone(), &st.data_dir),
+        // 模型密钥只进不出：界面能存、能删、能看存了哪些服务商，看不到密钥本身
+        "model.key.set" => {
+            let provider = params.get("provider").and_then(Value::as_str).unwrap_or("");
+            let key = params.get("key").and_then(Value::as_str).unwrap_or("");
+            keystore::model::save(&st.data_dir, provider, key)?;
+            Ok(json!({ "saved": keystore::model::saved(&st.data_dir) }))
+        }
+        "model.key.clear" => {
+            let provider = params.get("provider").and_then(Value::as_str).unwrap_or("");
+            keystore::model::clear(&st.data_dir, provider)?;
+            Ok(json!({ "saved": keystore::model::saved(&st.data_dir) }))
+        }
         "desktop.answer" => crate::exec::answer(&params),
         "desktop.cancel" => Ok(crate::exec::cancel()),
         "desktop.match" => crate::exec::command_match(&params),

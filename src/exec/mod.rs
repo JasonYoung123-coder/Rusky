@@ -32,6 +32,8 @@ pub mod overlay;
 #[cfg(windows)]
 pub mod run;
 #[cfg(windows)]
+pub mod task;
+#[cfg(windows)]
 #[allow(dead_code)]
 pub mod screen;
 
@@ -50,6 +52,20 @@ pub fn run_desktop(params: Value, emit: crate::voice::Emit) -> anyhow::Result<Va
     #[cfg(not(windows))]
     {
         let _ = (params, emit);
+        anyhow::bail!("只支持 Windows")
+    }
+}
+
+/// 规划任务：截图交给模型，模型给出的步骤逐批过安全门控执行，直到模型用文字回答（最多 20 轮）
+pub fn run_task(params: Value, emit: crate::voice::Emit, data_dir: &std::path::Path) -> anyhow::Result<Value> {
+    #[cfg(windows)]
+    {
+        let params: task::TaskParams = serde_json::from_value(params).map_err(|e| anyhow::anyhow!("任务格式不对：{e}"))?;
+        Ok(task::task(params, emit, data_dir))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (params, emit, data_dir);
         anyhow::bail!("只支持 Windows")
     }
 }

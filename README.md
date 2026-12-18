@@ -11,7 +11,7 @@ Rusky 是一个用 Rust 写的 Windows 桌面语音输入与桌面执行引擎�
 | 第 0 阶段 | 技术验证：豆包流式识别、麦克风采集、控件树读取（UIA）、SendInput 测速 | 已完成，结果见下文 |
 | 第 1 阶段 | 语音输入服务：按住说话热键、豆包流式识别、本地 Whisper 备用、密钥加密保存 | 已完成，已接入 megaMaster |
 | 第 2 阶段 | Rust 执行层：控件快照、安全规则、键鼠输入、人工接管检测、安全门控、审批 | 已完成（2026-12-18）：底层能力、安全规则、安全门控、截图比对、任务执行、megaMaster 审批面板、即时指令、原生浮层；读控件树和点击都比原版快，见下文 |
-| 第 3 阶段 | 模型编排：规划循环、MCP 桌面工具、用语音发起桌面任务 | 未开始 |
+| 第 3 阶段 | 模型编排：规划循环、MCP 桌面工具、用语音发起桌面任务 | 进行中：规划循环（DeepSeek、OpenAI 兼容接口）和语音发起已完成；MCP 桌面工具、Codex、Gemini Live 待做 |
 
 只支持 Windows（热键、DPAPI、UIA 都是 Windows API）。
 
@@ -22,7 +22,7 @@ Rusky 是一个用 Rust 写的 Windows 桌面语音输入与桌面执行引擎�
 - **监听与认证**：只监听 127.0.0.1，端口随机。宿主通过环境变量 `RUSKY_TOKEN` 传入令牌（至少 16 个字符），连接时 URL 必须带上 `?token=<令牌>`；请求带有 Origin 头的连接一律拒绝，网页无法连进来。
 - **启动握手**：准备好后在标准输出打印一行 `RUSKY_READY {"port":..,"version":..}`。
 - **协议**：在 WebSocket 上走 JSON-RPC 2.0。
-  - 方法：`status`、`config.set`、`key.set`、`key.clear`、`voice.start`、`voice.stop`、`voice.cancel`、`desktop.front`、`desktop.snapshot`、`desktop.match`、`desktop.run`、`desktop.answer`、`desktop.cancel`、`ping`。
+  - 方法：`status`、`config.set`、`key.set`、`key.clear`、`voice.start`、`voice.stop`、`voice.cancel`、`desktop.front`、`desktop.snapshot`、`desktop.match`、`desktop.run`、`desktop.task`、`desktop.answer`、`desktop.cancel`、`model.key.set`、`model.key.clear`、`ping`。
   - 通知：`voice.state`、`voice.level`、`voice.partial`、`voice.final`、`voice.canceled`、`desktop.proposal`、`desktop.closed`、`desktop.step`。
   - `desktop.run` 要等人回答，在后台执行，期间同一连接照常处理其他请求；连接断开时正在执行的任务自动停止。
 - **按住说话热键**：用低级键盘钩子实现，默认是右 Ctrl，可选右 Alt、F8–F10、Scroll Lock、Pause。按住期间如果按了别的键，就当作快捷键，这一段不录音；短于 300 毫秒的也不算；程序注入的按键会被忽略。
@@ -84,6 +84,29 @@ Rusky 启动时声明按物理像素处理坐标（Per-Monitor DPI 感知），�
 **门控真机测试（同一测试窗口，未优化的调试版）**：读画面和控件 158 ms；核对并用原生 Invoke 按下"下一步" 214 ms；按下后截图比对、认出画面变了 68 ms。"删除文件"被标为删除、需要亲手确认，拒绝后没有按下。
 
 **截图**：3840×2160 主显示器缩到 1440×810，每次 58–67 ms（首次约 100 ms）。屏幕上有动画时连续两帧很少逐像素相同，但整帧比对全部判为"未变"，不会把噪点误当成效果。
+
+## 规划循环（第 3 阶段，进行中）
+
+`desktop.task { text, mode, model, shareControls }` 让模型操作电脑，照 Opensky 的 `chat-completions.js` 移植（`src/model.rs`、`src/exec/task.rs`）：
+
+1. 截主显示器（长边 1440，PNG），开了"分享控件"时附上前台窗口的控件提示（标明是不可信的屏幕数据，邮箱、网址、长数字先去掉），连同原话发给模型。
+2. 模型要么用文字回答（任务结束），要么调用唯一的 `desktop` 工具给出 1–8 步。只认这一个工具、每次只能调用一次、调用编号不能重复，不符合就停下。
+3. 步骤先过和 `desktop.run` 相同的校验，再逐步过安全门控：要确认的推给 megaMaster 的审批小窗，模型声明的 `effect`（付款、删除、发送……）只能让门控多问，不能少问。
+4. 执行反馈作为工具结果回给模型，上一轮的截图从对话里删掉，再截新图。最多 20 轮。
+
+模型服务目前支持 DeepSeek（默认 `deepseek-flash`，直连、不走代理，关掉思考模式）和任意 OpenAI 兼容接口（要 https，本机服务可以用 http）。不跟随重定向；请求 90 秒超时；出错只报已知原因，不转述服务端原文。等模型回复时按停止也会立刻停下。
+
+模型密钥用 `model.key.set { provider, key }` 交给 Rusky，按服务商用 DPAPI 加密存在 `model-keys.bin`（和豆包密钥分开，用不同的附加熵）。Rusky 只回报存了哪些服务商的名字，不回传密钥。
+
+**模拟模型服务端到端实测（2026-12-18）**：本机起一个 OpenAI 兼容的模拟服务，经隔离的 megaMaster 发起任务。
+
+- 每次请求都带对了密钥、系统提示、唯一的 `desktop` 工具和截图（约 220–340 KB）；第二轮起旧截图已删，上一步的执行反馈作为工具结果带回。
+- 模型按控件提示要点测试窗口的"下一步"：审批小窗问的正是"下一步"并附了截图。选"不允许"后没有按下，任务报"你没有允许这一步"。选"允许"那次，人恰好切到了别的程序，门控复核发现目标变了，作废了这次点击。
+- 模型请求别的工具、重复同一个调用编号、要打开名单外的 `cmd.exe`，任务都被中止；等模型回复时按停止，77 ms 内结束。
+- 保存后的模型密钥不出现在 megaMaster 的任何状态里，数据目录里也找不到原文。
+- 直接调 Rusky 计时：一轮"截图 + 控件提示 + 编码"约 180–195 ms。
+
+用真实的 DeepSeek Flash 跑固定任务（第 3 阶段的验收标准），需要用户自己在 megaMaster 里填入密钥。
 
 ## 与 megaMaster 配合
 

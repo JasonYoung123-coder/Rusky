@@ -15,6 +15,7 @@ mod exec;
 mod hotkey;
 mod keystore;
 mod metrics;
+mod model;
 mod service;
 mod voice;
 mod whisper;
