@@ -58,6 +58,13 @@ pub fn foreground() -> isize {
     unsafe { GetForegroundWindow().0 as isize }
 }
 
+/// 前台窗口在屏幕上的位置（物理像素）
+pub fn foreground_rect() -> Option<super::map::Bounds> {
+    let mut r = windows::Win32::Foundation::RECT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(GetForegroundWindow(), &mut r).ok()? };
+    Some(super::map::Bounds { x: r.left as f64, y: r.top as f64, width: (r.right - r.left) as f64, height: (r.bottom - r.top) as f64 })
+}
+
 pub fn held(vk: i32) -> i16 {
     unsafe { GetAsyncKeyState(vk) }
 }

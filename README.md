@@ -11,7 +11,7 @@ Rusky 是一个用 Rust 写的 Windows 桌面语音输入与桌面执行引擎�
 | 第 0 阶段 | 技术验证：豆包流式识别、麦克风采集、控件树读取（UIA）、SendInput 测速 | 已完成，结果见下文 |
 | 第 1 阶段 | 语音输入服务：按住说话热键、豆包流式识别、本地 Whisper 备用、密钥加密保存 | 已完成，已接入 megaMaster |
 | 第 2 阶段 | Rust 执行层：控件快照、安全规则、键鼠输入、人工接管检测、安全门控、审批 | 已完成（2026-12-18）：底层能力、安全规则、安全门控、截图比对、任务执行、megaMaster 审批面板、即时指令、原生浮层；读控件树和点击都比原版快，见下文 |
-| 第 3 阶段 | 模型编排：规划循环、MCP 桌面工具、用语音发起桌面任务 | 进行中：规划循环（DeepSeek、OpenAI 兼容接口）和语音发起已完成；MCP 桌面工具、Codex、Gemini Live 待做 |
+| 第 3 阶段 | 模型编排：规划循环、MCP 桌面工具、用语音发起桌面任务 | 进行中：规划循环（DeepSeek、OpenAI 兼容接口）、语音发起、MCP 桌面工具已完成；用 Codex 做规划、Gemini Live 待做 |
 
 只支持 Windows（热键、DPAPI、UIA 都是 Windows API）。
 
@@ -22,7 +22,7 @@ Rusky 是一个用 Rust 写的 Windows 桌面语音输入与桌面执行引擎�
 - **监听与认证**：只监听 127.0.0.1，端口随机。宿主通过环境变量 `RUSKY_TOKEN` 传入令牌（至少 16 个字符），连接时 URL 必须带上 `?token=<令牌>`；请求带有 Origin 头的连接一律拒绝，网页无法连进来。
 - **启动握手**：准备好后在标准输出打印一行 `RUSKY_READY {"port":..,"version":..}`。
 - **协议**：在 WebSocket 上走 JSON-RPC 2.0。
-  - 方法：`status`、`config.set`、`key.set`、`key.clear`、`voice.start`、`voice.stop`、`voice.cancel`、`desktop.front`、`desktop.snapshot`、`desktop.match`、`desktop.run`、`desktop.task`、`desktop.answer`、`desktop.cancel`、`model.key.set`、`model.key.clear`、`ping`。
+  - 方法：`status`、`config.set`、`key.set`、`key.clear`、`voice.start`、`voice.stop`、`voice.cancel`、`desktop.front`、`desktop.snapshot`、`desktop.match`、`desktop.run`、`desktop.task`、`desktop.agent.look`、`desktop.agent.act`、`desktop.answer`、`desktop.cancel`、`model.key.set`、`model.key.clear`、`ping`。
   - 通知：`voice.state`、`voice.level`、`voice.partial`、`voice.final`、`voice.canceled`、`desktop.proposal`、`desktop.closed`、`desktop.step`。
   - `desktop.run` 要等人回答，在后台执行，期间同一连接照常处理其他请求；连接断开时正在执行的任务自动停止。
 - **按住说话热键**：用低级键盘钩子实现，默认是右 Ctrl，可选右 Alt、F8–F10、Scroll Lock、Pause。按住期间如果按了别的键，就当作快捷键，这一段不录音；短于 300 毫秒的也不算；程序注入的按键会被忽略。
@@ -107,6 +107,29 @@ Rusky 启动时声明按物理像素处理坐标（Per-Monitor DPI 感知），�
 - 直接调 Rusky 计时：一轮"截图 + 控件提示 + 编码"约 180–195 ms。
 
 用真实的 DeepSeek Flash 跑固定任务（第 3 阶段的验收标准），需要用户自己在 megaMaster 里填入密钥。
+
+## 给外部 Agent 的桌面工具（第 3 阶段）
+
+Claude Code、Codex 经 megaMaster 的 MCP 端点看屏幕、操作电脑，"想下一步"的是它们自己的模型（`src/exec/agent.rs`）。Rusky 提供两个方法：
+
+- `desktop.agent.look { client, shareControls }`：截主显示器，返回 PNG、截图编号、前台程序，开了"分享控件"时附控件提示。
+- `desktop.agent.act { client, look, steps, shareControls }`：照着最新的截图做 1–8 步，做完返回反馈和一张新截图。
+
+`client` 由 megaMaster 按令牌认定，不是 Agent 自己报的。和规划循环用同一个安全门控，另外：
+
+- **每一步都问**：不看用户给自己的任务设的确认范围，打开程序也要问。滚动、翻页、切标签不问。
+- **只认最新的截图**：每张截图只能用一次，照着旧截图给的步骤不执行，直接回一张新的。
+- **窗口没换才打字**：第一步就要打字或按键时，前台窗口必须还是截图时的那个，免得字落进 Agent 自己的终端。
+- **只比对前台窗口**：打字、按键前后只比对前台窗口那一块。Agent 的终端一直在滚动输出，比整张画面会次次误判成"目标变了"。点击照旧比对点击点附近。
+- **跨调用防重复**：上次没看到效果的动作，换一次调用再来也不执行。隔 5 分钟没动静才清掉。
+- 不允许或按了停止之后，不再附上新截图。
+
+**端到端实测（2026-12-20）**：隔离的 megaMaster、真实的 Rusky、一个测试窗口，角落里另放一个一直变色的窗口模拟终端。megaMaster 里的确认范围设成"都不问"。
+
+- 点"下一步"：弹出问题并附截图，选"允许"后窗口计数从 0 变成 1；选"不允许"后计数不变。
+- 点输入框再打中文、接着按 `ctrl+a`：三步都问了，文字正确，没有被一直变的窗口误判。
+- 照旧截图做、前台换了窗口再打字：都没有执行，也没有弹出问题。
+- 截图 136 ms；从调用到弹出问题 22–49 ms；Agent 中途取消后 78 ms 结束。
 
 ## 与 megaMaster 配合
 

@@ -283,7 +283,7 @@ pub(super) fn register(signal: Signal) -> Option<Running> {
 /// 真实桌面：要确认的动作推给 megaMaster 的审批面板
 pub(super) fn desktop(mode: &str, emit: &Emit) -> Desktop {
     let em = emit.clone();
-    Desktop { approver: Box::new(move |p| ask(&em, p)), mode: ReviewMode::parse(mode) }
+    Desktop { approver: Box::new(move |p| ask(&em, p)), mode: ReviewMode::parse(mode), front_only: false }
 }
 
 /// 执行一批步骤，返回每一步给模型的反馈；画面没变（unverified）时跳过这批剩下的。

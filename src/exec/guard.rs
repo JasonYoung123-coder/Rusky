@@ -25,6 +25,8 @@ pub const UNCERTAIN: &str = "No visible change. Inspect the next image. Do not r
 pub const UNCERTAIN_CLICK: &str =
     "No visible change near the click. Inspect the new image for effects elsewhere. Do not repeat the click or assume it worked.";
 pub const CHANGED: &str = "The screen changed. Check the result in the new image before continuing.";
+/// 动作做完后等这么久，界面一般就画完了
+pub const SETTLE_MS: u64 = 200;
 pub const SKIPPED: &str = " Remaining actions were skipped.";
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -130,6 +132,10 @@ pub trait Host {
     fn patch_matches(&self, old: &Frame, current: &Frame, step: &Step) -> bool {
         patch_matches(old, current, step)
     }
+    /// 同一批里接着打字、按键前，先等界面画完再取一张画面当基准，而不是用上一步刚做完那一瞬间的
+    fn settles(&self) -> bool {
+        false
+    }
 }
 
 /// [`Guard::before`] 的结果
@@ -203,6 +209,11 @@ impl<H: Host> Guard<H> {
     /// 当前请求的取消开关
     pub fn signal(&self) -> Signal {
         self.signal.clone()
+    }
+
+    /// 换一个取消开关，其他状态都留着（外部 Agent 的多次调用共用一个门控）
+    pub fn adopt(&mut self, signal: Signal) {
+        self.signal = signal;
     }
 
     /// 新请求或停止：取消进行中的审批和核对，忘掉上一次的画面、重复记录和打过的字
@@ -352,11 +363,20 @@ impl<H: Host> Guard<H> {
                 return Err(GuardError::NoEffect);
             }
         }
-        let review = needs_review(step);
+        // 打开固定的程序平时不问；要求每步都看的（保存的工作流、外部 Agent）才问
+        let review = needs_review(step) || (require_review && step.action == "open");
         if !click && !review {
             return Ok(Before::default());
         }
         check(false)?;
+        // 点击仍然和上一步之后的画面比（目标就在那张画面上）；只有不看位置的动作才换基准
+        if !click && self.host.settles() && self.observation.as_ref().is_some_and(|o| !o.observed) {
+            self.host.delay(SETTLE_MS);
+            let now = self.host.read();
+            if let (Some(o), Some(now)) = (self.observation.as_mut(), now) {
+                o.frame = now;
+            }
+        }
         let frame = match &self.observation {
             Some(o) => Some(o.frame.clone()),
             None => self.host.read(),
@@ -512,6 +532,7 @@ mod tests {
         press_fn: RefCell<Ctl>,
         matches_fn: RefCell<Ctl>,
         patch: RefCell<Option<Patch>>,
+        settles: Cell<bool>,
         front: RefCell<Option<App>>,
         mode: Cell<ReviewMode>,
         events: RefCell<Vec<String>>,
@@ -532,6 +553,7 @@ mod tests {
                 press_fn: RefCell::new(ctl_fn(|_, _, _| true)),
                 matches_fn: RefCell::new(ctl_fn(|_, _, _| true)),
                 patch: RefCell::new(None),
+                settles: Cell::new(false),
                 front: RefCell::new(None),
                 mode: Cell::new(ReviewMode::All),
                 events: RefCell::new(Vec::new()),
@@ -619,6 +641,9 @@ mod tests {
             self.mode.get()
         }
         fn delay(&self, _ms: u64) {}
+        fn settles(&self) -> bool {
+            self.settles.get()
+        }
         fn patch_matches(&self, old: &Frame, current: &Frame, step: &Step) -> bool {
             match self.patch.borrow_mut().as_mut() {
                 Some(f) => f(old, current, step),
@@ -714,6 +739,48 @@ mod tests {
             assert!(g.host.events().contains(&"ask".to_string()));
             assert!(!g.host.events().contains(&"press".to_string()));
         }
+    }
+
+    #[test]
+    fn opening_an_app_asks_only_when_every_step_must_be_seen() {
+        for (strict, asked) in [(false, 0), (true, 1)] {
+            let mut g = Guard::new(Fake::guard());
+            observe(&mut g, "before");
+            g.before(&act("open", Some("notepad")), &mut OK, strict).unwrap();
+            assert_eq!(g.host.asked.borrow().len(), asked, "{strict}");
+        }
+    }
+
+    #[test]
+    fn a_new_call_from_the_same_agent_cannot_repeat_an_input_without_effect() {
+        let mut g = Guard::new(Fake::guard());
+        observe(&mut g, "before");
+        let step = at("double_click", 500.0, 500.0);
+        g.before(&step, &mut OK, true).unwrap();
+        assert!(g.after(&step, false).unwrap().contains("No visible change"));
+        g.signal().abort();
+        g.adopt(Signal::default());
+        observe(&mut g, "before");
+        assert_eq!(g.before(&step, &mut OK, true).unwrap_err(), GuardError::NoEffect);
+        assert!(!g.signal().aborted());
+    }
+
+    #[test]
+    fn typing_after_another_step_compares_with_the_settled_screen() {
+        // 上一步刚做完的画面是 drawing，画完是 drawn，之后没再变
+        let run = |settles: bool, then: &'static str, step: Step| {
+            let mut g = Guard::new(Fake::guard().screen(&["drawing"]));
+            g.host.settles.set(settles);
+            observe(&mut g, "before");
+            g.after(&act("type", Some("a")), true).unwrap();
+            g.host.screen.borrow_mut().extend(["drawn", then]);
+            g.before(&step, &mut OK, true).map(|_| ())
+        };
+        let press = || act("press", Some("ctrl+a"));
+        assert_eq!(run(true, "drawn", press()), Ok(()));
+        assert_eq!(run(true, "another page", press()), Err(GuardError::TargetChanged), "问的时候和按的时候不一样照样停");
+        assert_eq!(run(false, "drawn", press()), Err(GuardError::TargetChanged));
+        assert_eq!(run(true, "drawn", at("double_click", 500.0, 500.0)), Err(GuardError::TargetChanged), "点击不换基准");
     }
 
     #[test]

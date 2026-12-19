@@ -49,6 +49,19 @@ pub fn region(frame: &Frame, step: &Step) -> (u32, u32, u32, u32) {
 
 /// 确认前后，目标附近看起来还一样吗。忽略 JPEG 噪点和闪烁的光标，但不能放过一个新出现的按钮。
 pub fn patch_matches(old: &Frame, current: &Frame, step: &Step) -> bool {
+    !old.is_empty() && area_matches(old, current, region(old, step))
+}
+
+/// 屏幕上的一块（物理像素）在截图里的位置。完全不在画面里时返回 None
+pub fn area(frame: &Frame, display: super::map::Bounds, part: super::map::Bounds) -> Option<(u32, u32, u32, u32)> {
+    let px = |v: f64, origin: f64, size: f64, pixels: u32| ((v - origin) * pixels as f64 / size).round().clamp(0.0, pixels as f64) as u32;
+    let (x0, x1) = (px(part.x, display.x, display.width, frame.width), px(part.x + part.width, display.x, display.width, frame.width));
+    let (y0, y1) = (px(part.y, display.y, display.height, frame.height), px(part.y + part.height, display.y, display.height, frame.height));
+    (x1 > x0 && y1 > y0).then(|| (x0, y0, x1 - x0, y1 - y0))
+}
+
+/// 两张截图的同一块看起来还一样吗
+pub fn area_matches(old: &Frame, current: &Frame, (x, y, w, h): (u32, u32, u32, u32)) -> bool {
     if old.is_empty() || current.is_empty() {
         return false;
     }
@@ -58,7 +71,6 @@ pub fn patch_matches(old: &Frame, current: &Frame, step: &Step) -> bool {
     if old.width != current.width || old.height != current.height {
         return false;
     }
-    let (x, y, w, h) = region(old, step);
     let limit = 320.min(((w * h) as f64 * 0.003).ceil() as u32);
     let stride = old.width as usize * 4;
     let mut different = 0u32;
@@ -163,6 +175,26 @@ mod tests {
         assert_eq!(scaled(3840, 2160), (1440, 810));
         assert_eq!(scaled(1280, 720), (1280, 720));
         assert_eq!(scaled(1080, 1920), (810, 1440));
+    }
+
+    #[test]
+    fn only_the_front_window_counts_for_agent_typing() {
+        use super::super::map::Bounds;
+        // 物理屏幕 2000×1000，截图缩成一半；前台窗口在左半边，右半边是一直滚动的终端
+        let display = Bounds { x: 0.0, y: 0.0, width: 2000.0, height: 1000.0 };
+        let old = solid(1000, 500, 200);
+        let window = area(&old, display, Bounds { x: 100.0, y: 100.0, width: 800.0, height: 600.0 }).unwrap();
+        assert_eq!(window, (50, 50, 400, 300));
+        let mut now = old.clone();
+        paint(&mut now, 600, 0, 300, 500, 0);
+        let typing = Step { action: "type".into(), ..Default::default() };
+        assert!(!patch_matches(&old, &now, &typing));
+        assert!(area_matches(&old, &now, window));
+        paint(&mut now, 200, 200, 60, 20, 0);
+        assert!(!area_matches(&old, &now, window));
+        // 一部分在屏幕外的窗口只比看得见的；完全在屏幕外就没得比
+        assert_eq!(area(&old, display, Bounds { x: -200.0, y: 900.0, width: 400.0, height: 600.0 }), Some((0, 450, 100, 50)));
+        assert_eq!(area(&old, display, Bounds { x: 3000.0, y: 0.0, width: 400.0, height: 600.0 }), None);
     }
 
     #[test]

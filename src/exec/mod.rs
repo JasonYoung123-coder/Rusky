@@ -23,6 +23,8 @@ pub mod safety;
 pub mod takeover;
 
 #[cfg(windows)]
+pub mod agent;
+#[cfg(windows)]
 #[allow(dead_code)]
 pub mod controls;
 #[cfg(windows)]
@@ -66,6 +68,34 @@ pub fn run_task(params: Value, emit: crate::voice::Emit, data_dir: &std::path::P
     #[cfg(not(windows))]
     {
         let _ = (params, emit, data_dir);
+        anyhow::bail!("只支持 Windows")
+    }
+}
+
+/// 外部 Agent 看一眼屏幕：截图、编号、前台程序，开了"分享控件"时附控件提示
+pub fn agent_look(params: Value, emit: crate::voice::Emit) -> anyhow::Result<Value> {
+    #[cfg(windows)]
+    {
+        let params: agent::LookParams = serde_json::from_value(params).map_err(|e| anyhow::anyhow!("参数不对：{e}"))?;
+        Ok(agent::look(params, emit))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (params, emit);
+        anyhow::bail!("只支持 Windows")
+    }
+}
+
+/// 外部 Agent 照着最新的截图做几步，每一步过安全门控；做完附上新截图
+pub fn agent_act(params: Value, emit: crate::voice::Emit) -> anyhow::Result<Value> {
+    #[cfg(windows)]
+    {
+        let params: agent::ActParams = serde_json::from_value(params).map_err(|e| anyhow::anyhow!("步骤格式不对：{e}"))?;
+        Ok(agent::act(params, emit))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (params, emit);
         anyhow::bail!("只支持 Windows")
     }
 }
@@ -256,6 +286,8 @@ pub fn controls_probe(delay: u64, repeat: usize, press: Option<String>) -> anyho
 pub struct Desktop {
     pub approver: Box<dyn Fn(&guard::Proposal) -> bool + Send>,
     pub mode: guard::ReviewMode,
+    /// 外部 Agent：打字、按键只比对前台窗口那一块。Agent 自己的终端就在屏幕上，整张画面一直在变
+    pub front_only: bool,
 }
 
 #[cfg(windows)]
@@ -284,6 +316,20 @@ impl guard::Host for Desktop {
     }
     fn review_mode(&self) -> guard::ReviewMode {
         self.mode
+    }
+    fn patch_matches(&self, old: &frame::Frame, current: &frame::Frame, step: &safety::Step) -> bool {
+        if !self.front_only || step.is_click() {
+            return frame::patch_matches(old, current, step);
+        }
+        // 打开固定的程序不落在任何窗口上，没有目标可比
+        if step.action == "open" {
+            return true;
+        }
+        let part = screen::display_bounds().zip(native::foreground_rect()).and_then(|(d, w)| frame::area(old, d, w));
+        part.is_some_and(|p| frame::area_matches(old, current, p))
+    }
+    fn settles(&self) -> bool {
+        self.front_only
     }
     fn show_label(&self, label: &str, x: i64, y: i64) {
         overlay::show(vec![overlay::Mark::Label { x: x as f64, y: y as f64, text: label.into() }]);
@@ -459,7 +505,7 @@ mod live {
                 // 只允许无害的"下一步"
                 name == "下一步"
             }),
-            mode: ReviewMode::All,
+            mode: ReviewMode::All, front_only: false,
         };
         let mut g = Guard::new(desktop);
         let t = std::time::Instant::now();
