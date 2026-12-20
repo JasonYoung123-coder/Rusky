@@ -269,6 +269,13 @@ fn wait_opened(from: isize, app: Option<&App>, signal: &Signal) {
     }
 }
 
+/// 屏幕上看不到的是哪几笔
+fn not_drawn(routes: &[Vec<Point>], bounds: Bounds) -> Vec<usize> {
+    let Some(shot) = screen::capture() else { return Vec::new() };
+    let back = |p: &Point| [(p.x - bounds.x) * 1000.0 / bounds.width, (p.y - bounds.y) * 1000.0 / bounds.height];
+    (0..routes.len()).filter(|i| !super::frame::line_seen(&shot, &routes[*i].iter().map(back).collect::<Vec<_>>())).collect()
+}
+
 fn step(g: &mut Guard<Desktop>, s: &Step, more: bool, bounds: Bounds, require_review: bool, marks: &mut Vec<Mark>) -> Result<String, GuardError> {
     // 标记只画在浮层上，不碰桌面，不用过门控；同一个任务里的标记叠在一起显示
     let mark = match s.action.as_str() {
@@ -349,8 +356,13 @@ fn step(g: &mut Guard<Desktop>, s: &Step, more: bool, bounds: Bounds, require_re
             let edge = |p: Point| Point { x: p.x.clamp(bounds.x, bounds.x + bounds.width - 1.0), y: p.y.clamp(bounds.y, bounds.y + bounds.height - 1.0) };
             let signal = g.signal();
             let mut owner = None;
-            for (i, line) in lines.iter().enumerate() {
-                let route: Vec<Point> = drag::route(line, curve).into_iter().map(edge).collect();
+            let routes: Vec<Vec<Point>> = lines.iter().map(|l| drag::route(l, curve).into_iter().map(edge).collect()).collect();
+            // 画完看一遍，没画上的补一次：画图软件刚换过工具时，会吞掉紧接着的第一笔
+            let mut todo: Vec<usize> = (0..routes.len()).collect();
+            let mut again = s.action == "sketch";
+            let mut i = 0;
+            while i < todo.len() {
+                let route = &routes[todo[i]];
                 native::move_to(route[0]).map_err(failed)?;
                 sleep(15);
                 if i == 0 {
@@ -362,7 +374,7 @@ fn step(g: &mut Guard<Desktop>, s: &Step, more: bool, bounds: Bounds, require_re
                 hands_off(false)?;
                 owner = native::app_at(route[0]);
                 // 按着鼠标时不等人把话说完，先把这一笔画完
-                native::drag(&route, &mut || {
+                native::drag(route, &mut || {
                     if signal.aborted() {
                         Err(Pause::Stopped)
                     } else if hotkey::chord() || (takeover::typing(&native::held) && !hotkey::held()) {
@@ -371,6 +383,16 @@ fn step(g: &mut Guard<Desktop>, s: &Step, more: bool, bounds: Bounds, require_re
                         Ok(())
                     }
                 })?;
+                i += 1;
+                if i == todo.len() && again {
+                    again = false;
+                    sleep(150);
+                    let missing = not_drawn(&routes, bounds);
+                    // 一笔都认不出来，多半是粗画笔或颜色和底色一样，重画也没用；只有一两笔时才值得再试
+                    if missing.len() < routes.len() || routes.len() <= 2 {
+                        todo.extend(missing);
+                    }
+                }
             }
         }
         "press" => {

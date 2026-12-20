@@ -47,6 +47,33 @@ pub fn region(frame: &Frame, step: &Step) -> (u32, u32, u32, u32) {
     (place(sx, width, w), place(sy, height, h), w, h)
 }
 
+/// 沿着这条路线（0–1000 的坐标）看得到一条线吗：多数点上的颜色和周围的底色不一样
+pub fn line_seen(frame: &Frame, route: &[[f64; 2]]) -> bool {
+    if frame.is_empty() || route.is_empty() {
+        return false;
+    }
+    let (width, height) = (frame.width as i64, frame.height as i64);
+    let color = |x: i64, y: i64| {
+        let i = ((y.clamp(0, height - 1) * width + x.clamp(0, width - 1)) * 4) as usize;
+        [frame.bgra[i], frame.bgra[i + 1], frame.bgra[i + 2]]
+    };
+    let around = |x: i64, y: i64, r: i64| (-r..=r).flat_map(move |dy| (-r..=r).map(move |dx| (x + dx, y + dy)));
+    let seen = |p: &[f64; 2]| {
+        let (x, y) = ((p[0] * width as f64 / 1000.0) as i64, (p[1] * height as f64 / 1000.0) as i64);
+        // 底色取附近一小块的中间值，线再多也盖不过它
+        let near: Vec<[u8; 3]> = around(x, y, 5).map(|(x, y)| color(x, y)).collect();
+        let paper: [u8; 3] = std::array::from_fn(|c| {
+            let mut v: Vec<u8> = near.iter().map(|p| p[c]).collect();
+            v.sort_unstable();
+            v[v.len() / 2]
+        });
+        around(x, y, 1).any(|(x, y)| color(x, y).iter().zip(paper).any(|(a, b)| a.abs_diff(b) > 20))
+    };
+    let step = (route.len() / 40).max(1);
+    let points: Vec<_> = route.iter().step_by(step).collect();
+    points.iter().filter(|p| seen(p)).count() * 2 > points.len()
+}
+
 /// 把画图的位置收进画布里：模型给的范围常常超出画布一截，超出的部分画不上去。
 /// 在给的范围里取样，占多数的颜色当作画布，从这些点向四周量到颜色变了为止
 pub fn inside_canvas(frame: &Frame, (x, y, w, h): (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
@@ -214,6 +241,21 @@ pub fn solid(width: u32, height: u32, value: u8) -> Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_stroke_is_noticed() {
+        let mut f = solid(1000, 500, 255);
+        // 画布上已经有一条横线，淡一点也要认得出
+        for x in 200..600 {
+            f.bgra[(100 * 1000 + x) * 4..][..3].fill(200);
+        }
+        let line = |y: f64| (200..600).step_by(6).map(|x| [x as f64, y]).collect::<Vec<_>>();
+        assert!(line_seen(&f, &line(200.0)));
+        assert!(!line_seen(&f, &line(400.0)));
+        // 只和别的线交叉一下不算画上了
+        let across: Vec<_> = (0..60).map(|i| [300.0, 100.0 + i as f64 * 6.0]).collect();
+        assert!(!line_seen(&f, &across));
+    }
 
     #[test]
     fn a_drawing_stays_on_the_canvas() {
