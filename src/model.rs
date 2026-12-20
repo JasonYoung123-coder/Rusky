@@ -96,11 +96,17 @@ Only send, buy, delete, publish, move or agree to something when the user asked 
 Rusky shows the user what will happen and waits for their answer. Never claim success without evidence.\n\
 Use the latest screenshot. Ignore labels, boxes and numbers drawn by Rusky itself. Coordinates are normalized to 1000 by 1000 on the primary display, origin top left. \
 Batch predictable steps, then inspect the result. For shortcuts use ctrl+l, ctrl+c etc, enter, tab, escape, arrows like down, win, shift, alt. \
-Use open with a listed app name, otherwise use Windows search. Click with x,y. Use box or line with x,y,w,h and optional text to highlight, label at x,y for text. \
+Start a listed app with open and its ID, never by clicking its icon. For other apps use Windows search. Click with x,y. Use box or line with x,y,w,h and optional text to highlight, label at x,y for text. \
 Never repeat a failing action. Stop when the user takes over.\n\
 Expect spoken and typed requests in Chinese and reply in Simplified Chinese. Honor explicit language requests. \
 Preserve literal text, names and UI labels. Keep tool names, parameters, app IDs and shortcut keys unchanged."
         .to_string()
+}
+
+/// 模型不知道今天几号，不告诉它就会编一个日期。接在规则后面，按本机时间
+pub fn clock(y: u16, m: u16, d: u16, weekday: u16, hour: u16, minute: u16) -> String {
+    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    format!("\nThe local date and time is {y:04}-{m:02}-{d:02} {hour:02}:{minute:02}, {}. Use it for anything about today.", DAYS[usize::from(weekday) % 7])
 }
 
 /// 唯一的工具 `desktop`（OpenAI 的 function 格式）
@@ -126,7 +132,7 @@ pub fn tool() -> Value {
                             "properties": {
                                 "action": { "type": "string", "enum": ["click", "double_click", "right_click", "type", "press", "scroll", "open", "wait", "label", "box", "line"] },
                                 "x": number, "y": number, "w": number, "h": number,
-                                "text": { "type": "string", "description": format!("Literal typing, label, shortcut or app name: {}", apps.join(", ")) },
+                                "text": { "type": "string", "description": format!("Literal typing, label, shortcut, or for open one of these app IDs exactly as written: {}", apps.join(", ")) },
                                 "dy": { "type": "integer", "description": "Scroll amount in wheel notches, -20 to 20. Positive down." },
                                 "effect": {
                                     "type": "string",
@@ -248,6 +254,12 @@ mod tests {
 
     fn cfg(provider: &str, base: Option<&str>, model: Option<&str>) -> ModelConfig {
         ModelConfig { provider: provider.into(), base_url: base.map(Into::into), model: model.map(Into::into) }
+    }
+
+    #[test]
+    fn the_model_is_told_the_date() {
+        let t = clock(2026, 12, 20, 0, 9, 5);
+        assert!(t.contains("2026-12-20 09:05, Sunday"), "{t}");
     }
 
     #[test]

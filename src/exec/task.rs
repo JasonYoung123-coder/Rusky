@@ -17,12 +17,14 @@ use serde_json::{json, Value};
 
 use super::guard::{Guard, Signal};
 use super::safety::Step;
-use super::{commands, frame, run, screen};
+use super::{commands, frame, native, run, screen};
 use crate::keystore;
 use crate::model::{self, Client, ModelConfig, BATCH};
 use crate::voice::Emit;
 
 pub const ROUNDS: usize = 20;
+/// 一个任务里，没过校验的步骤最多让模型改几次
+const REFUSALS: usize = 3;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,10 +59,11 @@ async fn abortable<T>(work: impl Future<Output = T>, signal: &Signal) -> Option<
 /// 模型给的工具参数 → 步骤。最多 BATCH 步，并且要通过和 desktop.run 相同的校验
 pub fn steps_from(arguments: &str) -> anyhow::Result<Vec<Step>> {
     let v: Value = serde_json::from_str(arguments).map_err(|_| anyhow::anyhow!("模型给的步骤不是合法的 JSON"))?;
-    let steps: Vec<Step> = serde_json::from_value(v.get("steps").cloned().unwrap_or(Value::Null)).map_err(|_| anyhow::anyhow!("模型给的步骤格式不对"))?;
+    let mut steps: Vec<Step> = serde_json::from_value(v.get("steps").cloned().unwrap_or(Value::Null)).map_err(|_| anyhow::anyhow!("模型给的步骤格式不对"))?;
     if steps.len() > BATCH {
         anyhow::bail!("模型一次给了 {} 步，最多 {BATCH} 步", steps.len());
     }
+    commands::name_apps(&mut steps);
     run::validate(&steps)?;
     Ok(steps)
 }
@@ -78,6 +81,11 @@ pub fn describe(step: &Step) -> String {
         "label" | "box" | "line" => "在屏幕上标注".into(),
         _ => commands::label(step),
     }
+}
+
+/// 整批步骤没过校验时给模型的答复
+fn refusal(reason: &str) -> String {
+    format!("None of these steps ran. {reason}. Use only the listed actions, app IDs and supported keys, or find another way.")
 }
 
 /// 上一轮的截图和控件提示已经用过了，只留下第一段文字，省流量也省模型的上下文
@@ -118,7 +126,8 @@ pub fn task(params: TaskParams, emit: Emit, data_dir: &Path) -> Value {
     let progress = |round: usize, phase: &str, steps: Option<Vec<String>>| {
         emit("desktop.task", json!({ "round": round + 1, "phase": phase, "steps": steps }));
     };
-    let mut messages = vec![json!({ "role": "system", "content": model::instructions() })];
+    let mut messages = vec![json!({ "role": "system", "content": format!("{}{}", model::instructions(), native::clock()) })];
+    let mut refused = 0;
     let mut seen = HashSet::new();
     let mut marks = Vec::new();
     for round in 0..ROUNDS {
@@ -164,7 +173,17 @@ pub fn task(params: TaskParams, emit: Emit, data_dir: &Path) -> Value {
         }
         let steps = match steps_from(&call.arguments) {
             Ok(s) => s,
-            Err(e) => return fail(e.to_string(), round + 1),
+            // 整批都没执行。告诉模型哪里不行，让它换个做法；一直改不对就停
+            Err(e) => {
+                refused += 1;
+                if refused > REFUSALS || serde_json::from_str::<Value>(&call.arguments).is_err() {
+                    return fail(e.to_string(), round + 1);
+                }
+                forget_picture(&mut messages);
+                messages.push(reply.message);
+                messages.push(json!({ "role": "tool", "tool_call_id": call.id, "content": refusal(&e.to_string()) }));
+                continue;
+            }
         };
         progress(round, "act", Some(steps.iter().map(describe).collect()));
         let feedback = match run::batch(&mut g, &steps, bounds, false, &mut marks, &emit) {
@@ -196,6 +215,8 @@ mod tests {
         assert!(steps_from(r#"{"steps":"x"}"#).is_err());
         assert!(steps_from(r#"{"steps":[]}"#).is_err());
         assert!(steps_from(r#"{"steps":[{"action":"open","text":"cmd.exe","effect":"run"}]}"#).is_err());
+        let named = steps_from(r#"{"steps":[{"action":"open","text":"记事本","effect":"none"}]}"#).unwrap();
+        assert_eq!(named[0].text.as_deref(), Some("notepad"));
         let nine = format!(r#"{{"steps":[{}]}}"#, vec![r#"{"action":"wait","effect":"none"}"#; BATCH + 1].join(","));
         assert!(steps_from(&nine).is_err());
     }
@@ -205,6 +226,13 @@ mod tests {
         let click = Step { action: "click".into(), x: Some(281.4), y: Some(120.0), ..Default::default() };
         assert_eq!(describe(&click), "点击（281, 120）");
         assert_eq!(describe(&Step { action: "box".into(), ..Default::default() }), "在屏幕上标注");
+    }
+
+    #[test]
+    fn a_refused_batch_is_explained() {
+        let e = steps_from(r#"{"steps":[{"action":"press","text":"f5","effect":"none"}]}"#).unwrap_err();
+        let t = refusal(&e.to_string());
+        assert!(t.starts_with("None of these steps ran.") && t.contains("f5"), "{t}");
     }
 
     #[test]

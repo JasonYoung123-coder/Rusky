@@ -47,6 +47,33 @@ pub fn open_target(name: &str) -> Option<(&'static str, &'static str)> {
     APPS.iter().find(|a| a.0 == name).map(|a| (a.2, a.3))
 }
 
+/// 模型写的程序名 → 名单里的代号。中文任务里它常写"记事本"而不是 notepad；认不出返回 None，名单不变
+pub fn app_id(name: &str) -> Option<&'static str> {
+    let name = name.trim().to_lowercase();
+    // 偶尔会把代号和中文名写在一起："calculator (计算器)"，两边指的是同一个才认
+    if let Some((id, label)) = name.strip_suffix([')', '）']).and_then(|n| n.split_once(['(', '（'])) {
+        return one_name(id).filter(|a| one_name(label) == Some(a));
+    }
+    one_name(&name)
+}
+
+fn one_name(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    let bare = name.strip_suffix(".exe").unwrap_or(name);
+    let english = en_app(bare);
+    let listed = |n: &str| APPS.iter().find(|a| a.0 == n || a.1.to_lowercase() == n).map(|a| a.0);
+    listed(bare).or_else(|| zh_app(bare)).or_else(|| listed(&english))
+}
+
+/// 把步骤里要打开的程序名统一成代号，后面的校验、审批文字和防重复都按代号来
+pub fn name_apps(steps: &mut [Step]) {
+    for s in steps.iter_mut().filter(|s| s.action == "open") {
+        if let Some(id) = s.text.as_deref().and_then(app_id) {
+            s.text = Some(id.into());
+        }
+    }
+}
+
 /// 一条命中的指令：要执行的一步 + 给人看的中文说明
 #[derive(Debug, Clone, PartialEq)]
 pub struct Command {
@@ -811,6 +838,24 @@ mod tests {
         }
         for (name, ..) in APPS {
             assert!(open_target(name).is_some());
+        }
+    }
+
+    #[test]
+    fn app_names_written_by_a_model() {
+        for (id, label, ..) in APPS {
+            assert_eq!(app_id(id), Some(*id));
+            assert_eq!(app_id(label), Some(*id), "{label}");
+        }
+        for (name, id) in [
+            (" 记事本 ", "notepad"), ("Notepad", "notepad"), ("notepad.exe", "notepad"), ("谷歌浏览器", "chrome"),
+            ("Google Chrome", "chrome"), ("Microsoft Edge", "edge"), ("File Explorer", "files"), ("设置", "settings"),
+            ("calculator (计算器)", "calculator"), ("settings（系统设置）", "settings"),
+        ] {
+            assert_eq!(app_id(name), Some(id), "{name}");
+        }
+        for name in ["", "cmd", "cmd.exe", "powershell", "终端", "微信", "C:\\x\\notepad.exe", "notepad.exe a.txt", "notepad & calc", "桌面", "notepad (cmd)", "notepad (计算器)", "(记事本)"] {
+            assert_eq!(app_id(name), None, "{name}");
         }
     }
 

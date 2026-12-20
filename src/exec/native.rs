@@ -124,6 +124,12 @@ pub fn click(right: bool, count: u32) -> Result<()> {
     Ok(())
 }
 
+/// 本机日期和时间，写成给模型看的一句话
+pub fn clock() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    crate::model::clock(t.wYear, t.wMonth, t.wDay, t.wDayOfWeek, t.wHour, t.wMinute)
+}
+
 /// 打开固定名单里的程序或文件夹（目标和参数来自 commands::APPS，不接受任意路径）
 pub fn open(target: &str, args: &str) -> Result<()> {
     use windows::core::{HSTRING, PCWSTR};

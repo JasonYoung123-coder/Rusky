@@ -75,6 +75,7 @@ pub fn prepare(mut steps: Vec<Step>) -> anyhow::Result<Vec<Step>> {
             s.text = Some(format!("point to {name}"));
         }
     }
+    commands::name_apps(&mut steps);
     run::validate(&steps)?;
     Ok(steps)
 }
@@ -220,6 +221,7 @@ mod tests {
         assert!(prepare(vec![s("wait", None); BATCH + 1]).is_err());
         assert!(prepare(vec![]).is_err());
         assert!(prepare(vec![s("open", Some("cmd.exe"))]).is_err());
+        assert_eq!(prepare(vec![s("open", Some("记事本"))]).unwrap()[0].text.as_deref(), Some("notepad"));
         let p = prepare(vec![s("point", Some("下一步"))]).unwrap();
         assert_eq!(map::point_target(p[0].text.as_deref().unwrap(), "auto").unwrap().label, "下一步");
         assert!(prepare(vec![s("point", Some(" "))]).is_err());
