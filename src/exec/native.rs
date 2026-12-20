@@ -165,6 +165,64 @@ pub fn click(right: bool, count: u32) -> Result<()> {
     Ok(())
 }
 
+/// 发一次真正的鼠标移动。按着键拖动时只挪光标（SetCursorPos）不够：画图这类程序收不到中间的点
+fn glide(p: Point) -> Result<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK};
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
+    let (x, y, w, h) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) };
+    // 整个虚拟屏幕分成 65536 份，取像素中间，换算回来不会差一格
+    let unit = |v: f64, origin: i32, size: i32| ((v.round() - origin as f64 + 0.5) * 65536.0 / size.max(1) as f64) as i32;
+    let mut m = mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0);
+    m.Anonymous.mi.dx = unit(p.x, x, w);
+    m.Anonymous.mi.dy = unit(p.y, y, h);
+    send(&[m])
+}
+
+/// 按下左键，离开作用域时一定松开：中途出错、被停止、人接管都不能让键一直按着
+struct Pressed;
+
+impl Pressed {
+    fn down() -> Result<Self> {
+        send(&[mouse(MOUSEEVENTF_LEFTDOWN, 0)])?;
+        Ok(Pressed)
+    }
+}
+
+impl Drop for Pressed {
+    fn drop(&mut self) {
+        let _ = send(&[mouse(MOUSEEVENTF_LEFTUP, 0)]);
+    }
+}
+
+/// 从光标现在的位置（路线的第一个点）按住左键走完整条路线。每小步都检查：要停就停，
+/// 光标不在刚放的位置就是人动了鼠标
+pub fn drag(route: &[Point], check: &mut dyn FnMut() -> Result<(), Pause>) -> Result<(), Pause> {
+    let failed = |e: anyhow::Error| Pause::Failed(e.to_string());
+    let wait = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+    let _pressed = Pressed::down().map_err(failed)?;
+    wait(30);
+    let mut last = route[0];
+    for p in &route[1..] {
+        check()?;
+        if cursor().is_none_or(|now| super::takeover::moved_during_action(None, last, now)) {
+            return Err(Pause::PointerMoved);
+        }
+        glide(*p).map_err(failed)?;
+        last = *p;
+        wait(4);
+    }
+    wait(30);
+    Ok(())
+}
+
+/// 这个位置上的窗口属于哪个程序
+pub fn app_at(p: Point) -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::WindowFromPoint;
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(WindowFromPoint(POINT { x: p.x.round() as i32, y: p.y.round() as i32 }), Some(&mut pid)) };
+    process_name(pid)
+}
+
 /// 本机日期和时间，写成给模型看的一句话
 pub fn clock() -> String {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };

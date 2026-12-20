@@ -36,7 +36,7 @@ pub fn scaled(width: u32, height: u32) -> (u32, u32) {
 pub fn region(frame: &Frame, step: &Step) -> (u32, u32, u32, u32) {
     let (width, height) = (frame.width, frame.height);
     let (Some(sx), Some(sy)) = (step.x, step.y) else { return (0, 0, width, height) };
-    if !step.is_click() || !sx.is_finite() || !sy.is_finite() {
+    if !step.aims() || !sx.is_finite() || !sy.is_finite() {
         return (0, 0, width, height);
     }
     let (w, h) = (240.min(width), 108.min(height));
@@ -50,6 +50,27 @@ pub fn region(frame: &Frame, step: &Step) -> (u32, u32, u32, u32) {
 /// 确认前后，目标附近看起来还一样吗。忽略 JPEG 噪点和闪烁的光标，但不能放过一个新出现的按钮。
 pub fn patch_matches(old: &Frame, current: &Frame, step: &Step) -> bool {
     !old.is_empty() && area_matches(old, current, region(old, step))
+}
+
+/// 拖动经过的那一块（四周多留一点，放得下笔画的粗细）看起来还一样吗
+pub fn path_matches(old: &Frame, current: &Frame, step: &Step) -> bool {
+    let Some(path) = step.path.as_deref().filter(|p| !p.is_empty() && !old.is_empty()) else { return old == current };
+    let side = |axis: usize, size: u32| {
+        let at = |v: f64| v * size as f64 / 1000.0;
+        let low = path.iter().map(|p| at(p[axis])).fold(f64::MAX, f64::min);
+        let high = path.iter().map(|p| at(p[axis])).fold(f64::MIN, f64::max);
+        let start = (low - 12.0).clamp(0.0, size as f64 - 1.0) as u32;
+        (start, ((high + 12.0).min(size as f64) as u32).saturating_sub(start).max(1))
+    };
+    let ((x, w), (y, h)) = (side(0, old.width), side(1, old.height));
+    // 大图形的线很细，按面积算的容差会把它漏掉，所以分成小块看
+    const TILE: u32 = 48;
+    (0..w.div_ceil(TILE)).all(|i| {
+        (0..h.div_ceil(TILE)).all(|j| {
+            let (tx, ty) = (x + i * TILE, y + j * TILE);
+            area_matches(old, current, (tx, ty, TILE.min(x + w - tx), TILE.min(y + h - ty)))
+        })
+    })
 }
 
 /// 屏幕上的一块（物理像素）在截图里的位置。完全不在画面里时返回 None

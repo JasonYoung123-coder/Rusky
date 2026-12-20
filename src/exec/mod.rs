@@ -36,6 +36,10 @@ pub mod run;
 #[allow(dead_code)]
 pub mod apps;
 #[allow(dead_code)]
+pub mod drag;
+#[allow(dead_code)]
+pub mod sketch;
+#[allow(dead_code)]
 pub mod talk;
 #[cfg(windows)]
 pub mod task;
@@ -332,7 +336,7 @@ impl guard::Host for Desktop {
         self.mode
     }
     fn patch_matches(&self, old: &frame::Frame, current: &frame::Frame, step: &safety::Step) -> bool {
-        if step.is_click() {
+        if step.aims() {
             return frame::patch_matches(old, current, step);
         }
         // 打字、按键只比对前台窗口那一块：别的窗口、任务栏、megaMaster 自己的进度文字一直在变，
@@ -343,6 +347,9 @@ impl guard::Host for Desktop {
         }
         let part = screen::display_bounds().zip(native::foreground_rect()).and_then(|(d, w)| frame::area(old, d, w));
         part.is_some_and(|p| frame::area_matches(old, current, p))
+    }
+    fn path_unchanged(&self, old: &frame::Frame, current: &frame::Frame, step: &safety::Step) -> bool {
+        frame::path_matches(old, current, step)
     }
     fn settles(&self) -> bool {
         true

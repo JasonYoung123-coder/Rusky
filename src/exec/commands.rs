@@ -164,6 +164,8 @@ pub fn label(step: &Step) -> String {
         "open" => format!("打开{}", APPS.iter().find(|a| a.0 == text).map(|a| a.1).unwrap_or(text)),
         "numbers" => if text == "show" { "显示编号".into() } else { "隐藏编号".into() },
         "pick" => format!("点击编号 {text}"),
+        "drag" => "按住鼠标拖动".into(),
+        "sketch" => "用鼠标画图".into(),
         "label" => "标注文字".into(),
         "point" => "指出控件".into(),
         other => other.into(),

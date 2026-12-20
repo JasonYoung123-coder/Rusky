@@ -19,15 +19,17 @@ use super::guard::{Guard, GuardError, Proposal, ReviewMode, Signal};
 use super::map::Bounds;
 use super::safety::Step;
 use super::apps::{self, App};
-use super::takeover::{self, Pause, Point};
+use super::takeover::{self, point, Pause, Point};
 use super::talk;
 use crate::hotkey;
 use super::overlay::{self, Mark};
-use super::{commands, keys, native, screen, Desktop};
+use super::{commands, drag, keys, safety, sketch, native, screen, Desktop};
 use crate::voice::Emit;
 
 pub const ANSWER_WAIT: Duration = Duration::from_secs(24);
 pub const MAX_STEPS: usize = 20;
+/// 画完一幅图给模型的话：不说清楚它会一直涂改
+pub const DRAWN: &str = "The whole sketch was drawn with the current tool and color. If the picture is recognizable, finish now with one sentence.";
 
 static CURRENT: Mutex<Option<Signal>> = Mutex::new(None);
 static PENDING: LazyLock<Mutex<HashMap<u64, mpsc::Sender<bool>>>> = LazyLock::new(Default::default);
@@ -65,6 +67,29 @@ pub fn validate(steps: &[Step]) -> Result<()> {
                 if s.x.is_none() || s.y.is_none() {
                     bail!("第 {n} 步点击缺少位置");
                 }
+            }
+            "drag" => {
+                let path = s.path.as_deref().unwrap_or(&[]);
+                if path.len() < 2 || path.len() > drag::POINTS {
+                    bail!("第 {n} 步：拖动要给 2–{} 个点", drag::POINTS);
+                }
+                if !path.iter().flatten().all(|v| inside(Some(*v))) {
+                    bail!("第 {n} 步：拖动经过的点要在 0–1000 之间");
+                }
+            }
+            "sketch" => {
+                let (Some(x), Some(y), Some(w), Some(h)) = (s.x, s.y, s.w, s.h) else { bail!("第 {n} 步：画图要有 x、y、w、h") };
+                if !(w >= 20.0 && h >= 20.0) {
+                    bail!("第 {n} 步：画图的 w 和 h 至少要 20");
+                }
+                // 模型常把宽高当成像素写，要说清楚超了多少它才改得对
+                if x + w > 1000.0 || y + h > 1000.0 {
+                    bail!(
+                        "第 {n} 步：x+w={:.0}、y+h={:.0}，都不能超过 1000。这里的单位不是像素，整个屏幕的宽和高各算 1000；在 x={x:.0}、y={y:.0} 处 w 最多 {:.0}、h 最多 {:.0}，还要留在画布里面",
+                        x + w, y + h, 1000.0 - x, 1000.0 - y
+                    );
+                }
+                sketch::strokes(text).map_err(|e| anyhow::anyhow!("第 {n} 步：{e}"))?;
             }
             "press" => {
                 keys::parse_chord(text).map_err(|e| anyhow::anyhow!("第 {n} 步：{e}"))?;
@@ -266,6 +291,36 @@ fn step(g: &mut Guard<Desktop>, s: &Step, more: bool, bounds: Bounds, require_re
         }
         return Ok(String::new());
     }
+    let at = |v: f64, origin: f64, size: f64| origin + (v * size / 1000.0).round().min(size - 1.0);
+    let place = |p: [f64; 2]| Point { x: at(p[0], bounds.x, bounds.width), y: at(p[1], bounds.y, bounds.height) };
+    // 画图：先算出每一笔在屏幕上的位置，经过的范围记成 path
+    let drawn: Vec<Vec<Point>> = if s.action == "sketch" {
+        let area = place([s.x.unwrap_or(0.0), s.y.unwrap_or(0.0)]);
+        let size = (s.w.unwrap_or(0.0) * bounds.width / 1000.0, s.h.unwrap_or(0.0) * bounds.height / 1000.0);
+        sketch::fit(&sketch::strokes(s.text.as_deref().unwrap_or("")).map_err(failed)?, (area.x, area.y, size.0, size.1))
+    } else {
+        Vec::new()
+    };
+    let extent;
+    let s = if let Some(first) = drawn.first().map(|d| d[0]) {
+        let back = |p: Point| [(p.x - bounds.x) * 1000.0 / bounds.width, (p.y - bounds.y) * 1000.0 / bounds.height];
+        let edge = |pick: fn(f64, f64) -> f64, from: f64| drawn.iter().flatten().fold(point(from, from), |a, p| point(pick(a.x, p.x), pick(a.y, p.y)));
+        extent = Step { path: Some(vec![back(first), back(edge(f64::min, f64::MAX)), back(edge(f64::max, f64::MIN))]), ..s.clone() };
+        &extent
+    } else {
+        s
+    };
+    // 拖动的起点当作它的位置：点中什么、附近变没变都看这里
+    let aimed;
+    let s = match s.path.as_deref() {
+        Some(path @ [first, _, ..]) if s.drags() => {
+            let files = path.iter().copied().any(|p| native::app_at(place(p)).is_some_and(|id| safety::moves_files(&id)));
+            let cheap = matches!(s.effect.as_deref(), None | Some("none" | "agree"));
+            aimed = Step { x: Some(first[0]), y: Some(first[1]), effect: if files && cheap { Some("move".into()) } else { s.effect.clone() }, ..s.clone() };
+            &aimed
+        }
+        _ => s,
+    };
     // 按键必须发到确认之前的那个窗口
     let target = matches!(s.action.as_str(), "type" | "press").then(native::foreground);
     let same_window = || if target == Some(native::foreground()) { Ok(()) } else { Err(GuardError::TargetChanged) };
@@ -277,8 +332,7 @@ fn step(g: &mut Guard<Desktop>, s: &Step, more: bool, bounds: Bounds, require_re
     let text = s.text.as_deref().unwrap_or("");
     match s.action.as_str() {
         "click" | "double_click" | "right_click" => {
-            let at = |v: f64, origin: f64, size: f64| origin + (v * size / 1000.0).round().min(size - 1.0);
-            let p = Point { x: at(s.x.unwrap_or(0.0), bounds.x, bounds.width), y: at(s.y.unwrap_or(0.0), bounds.y, bounds.height) };
+            let p = place([s.x.unwrap_or(0.0), s.y.unwrap_or(0.0)]);
             native::move_to(p).map_err(failed)?;
             sleep(15);
             g.recheck(&before, s)?;
@@ -288,6 +342,36 @@ fn step(g: &mut Guard<Desktop>, s: &Step, more: bool, bounds: Bounds, require_re
                 return Err(Pause::PointerMoved.into());
             }
             native::click(s.action == "right_click", if s.action == "double_click" { 2 } else { 1 }).map_err(failed)?;
+        }
+        "drag" | "sketch" => {
+            let curve = s.curve == Some(true);
+            let lines = if s.action == "sketch" { drawn } else { vec![s.path.iter().flatten().map(|p| place(*p)).collect()] };
+            let edge = |p: Point| Point { x: p.x.clamp(bounds.x, bounds.x + bounds.width - 1.0), y: p.y.clamp(bounds.y, bounds.y + bounds.height - 1.0) };
+            let signal = g.signal();
+            let mut owner = None;
+            for (i, line) in lines.iter().enumerate() {
+                let route: Vec<Point> = drag::route(line, curve).into_iter().map(edge).collect();
+                native::move_to(route[0]).map_err(failed)?;
+                sleep(15);
+                if i == 0 {
+                    g.recheck(&before, s)?;
+                } else if native::app_at(route[0]) != owner {
+                    // 画到一半，别的窗口盖了上来
+                    return Err(Pause::TargetChanged.into());
+                }
+                hands_off(false)?;
+                owner = native::app_at(route[0]);
+                // 按着鼠标时不等人把话说完，先把这一笔画完
+                native::drag(&route, &mut || {
+                    if signal.aborted() {
+                        Err(Pause::Stopped)
+                    } else if hotkey::chord() || (takeover::typing(&native::held) && !hotkey::held()) {
+                        Err(Pause::TookControl)
+                    } else {
+                        Ok(())
+                    }
+                })?;
+            }
         }
         "press" => {
             same_window()?;
@@ -322,7 +406,8 @@ fn step(g: &mut Guard<Desktop>, s: &Step, more: bool, bounds: Bounds, require_re
         }
     }
     sleep(55);
-    g.after(s, more)
+    let seen = g.after(s, more)?;
+    Ok(if s.action == "sketch" && !g.unverified { format!("{seen} {DRAWN}") } else { seen })
 }
 
 /// 正在执行的任务的登记。离开作用域时撤销

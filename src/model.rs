@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use crate::exec::commands::APPS;
 
 /// 一批最多几步（和 Opensky 一样）
-pub const BATCH: usize = 8;
+pub const BATCH: usize = 12;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -96,7 +96,11 @@ Only send, buy, delete, publish, move or agree to something when the user asked 
 Rusky shows the user what will happen and waits for their answer. Never claim success without evidence.\n\
 Use the latest screenshot. Ignore labels, boxes and numbers drawn by Rusky itself. Coordinates are normalized to 1000 by 1000 on the primary display, origin top left. \
 Batch predictable steps, then inspect the result. For shortcuts use ctrl+l, ctrl+c etc, enter, tab, escape, arrows like down, win, shift, alt. \
-Start any app with open, never by clicking its icon or through Windows search: use a listed ID, or for other apps the name as the user said it, which Rusky looks up in the Start menu of this computer. If it offers similar names, use the one the user clearly means, otherwise ask which. Click with x,y. Use box or line with x,y,w,h and optional text to highlight, label at x,y for text. \
+Start any app with open, never by clicking its icon or through Windows search: use a listed ID, or for other apps the name as the user said it, which Rusky looks up in the Start menu of this computer. If it offers similar names, use the one the user clearly means, otherwise ask which. Click with x,y. Use box or line with x,y,w,h and optional text to highlight, label at x,y for text: these three only annotate the screen for the user and never draw in an app. \
+To select text, move a slider or pull something use drag, which holds the left button along path. \
+To draw a picture in a paint app use sketch, which draws with the mouse: x,y,w,h is the empty canvas area to use, well inside the canvas and in the same 0 to 1000 units as every position, so x+w and y+h stay below 1000, and text is SVG shapes in a 0 to 100 square, y down. Compose the whole picture in that one text, every part of it, usually 10 to 40 shapes: never one shape per sketch. Make it large, at least 400 by 400 when the canvas allows, with the parts touching where they should and recognizable details. Only outlines are drawn, so nothing hides what is behind it: leave out hidden lines, and use fill, stroke or text attributes for nothing. \
+Put the sketch in your first call. Only if another tool is selected, click the pencil or brush before it. Use the current color unless the user asks for colors, then one sketch per color over the same x,y,w,h. After drawing look once and finish with one sentence: do not undo, redraw or polish unless a main part is missing or the user asks. \
+Never solve a CAPTCHA. \
 Never repeat a failing action. Stop when the user takes over.\n\
 Requests are usually spoken, so a word may be misheard: choose the reading that fits the screen and the earlier turns. \
 A question about the screen only needs a short text answer, no action. Finish with one short sentence. Expect requests in Chinese and reply in Simplified Chinese. Honor explicit language requests. \
@@ -131,9 +135,11 @@ pub fn tool() -> Value {
                             "type": "object",
                             "required": ["action", "effect"],
                             "properties": {
-                                "action": { "type": "string", "enum": ["click", "double_click", "right_click", "type", "press", "scroll", "open", "wait", "label", "box", "line"] },
+                                "action": { "type": "string", "enum": ["click", "double_click", "right_click", "type", "press", "scroll", "open", "wait", "drag", "sketch", "label", "box", "line"] },
+                                "path": { "type": "array", "minItems": 2, "maxItems": crate::exec::drag::POINTS, "items": { "type": "object", "required": ["x", "y"], "properties": { "x": number, "y": number } }, "description": "For drag: points on the screen, 0 to 1000 like x and y. The button goes down at the first and up at the last." },
+                                "curve": { "type": "boolean", "description": "For drag: follow a smooth curve through the points instead of straight lines." },
                                 "x": number, "y": number, "w": number, "h": number,
-                                "text": { "type": "string", "description": format!("Literal typing, label, shortcut, or for open an app name, or one of these IDs exactly as written: {}", apps.join(", ")) },
+                                "text": { "type": "string", "description": format!("Literal typing, label, shortcut, for sketch the SVG shapes (circle, ellipse, rect, line, polyline, polygon, path with d), or for open an app name, or one of these IDs exactly as written: {}", apps.join(", ")) },
                                 "dy": { "type": "integer", "description": "Scroll amount in wheel notches, -20 to 20. Positive down." },
                                 "effect": {
                                     "type": "string",

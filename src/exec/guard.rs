@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-use super::frame::{patch_matches, Frame};
+use super::frame::{patch_matches, path_matches, Frame};
 use super::map::{control_map, find_label, hints, hit, point_target, Bounds, Control, Item, Snapshot};
 use super::safety::{cost, mutates, needs_hand, needs_review, repeats, signature, App, Signature, Step};
 use super::takeover::Pause;
@@ -132,6 +132,10 @@ pub trait Host {
     fn patch_matches(&self, old: &Frame, current: &Frame, step: &Step) -> bool {
         patch_matches(old, current, step)
     }
+    /// 拖动经过的地方还和原来一样吗
+    fn path_unchanged(&self, old: &Frame, current: &Frame, step: &Step) -> bool {
+        path_matches(old, current, step)
+    }
     /// 同一批里接着打字、按键前，先等界面画完再取一张画面当基准，而不是用上一步刚做完那一瞬间的
     fn settles(&self) -> bool {
         false
@@ -238,7 +242,7 @@ impl<H: Host> Guard<H> {
             ReviewMode::Never => false,
             // 只在出错会付款、发送、删除、移动、录制时问
             ReviewMode::Matters => kind.is_some(),
-            ReviewMode::Clicks => step.is_click(),
+            ReviewMode::Clicks => step.aims(),
             ReviewMode::All => true,
         }
     }
@@ -350,7 +354,7 @@ impl<H: Host> Guard<H> {
             return Err(GuardError::WaitingForScreen);
         }
         let click = step.is_click();
-        let item = match (click, step.x, step.y, self.observation.is_some()) {
+        let item = match (step.aims(), step.x, step.y, self.observation.is_some()) {
             (true, Some(x), Some(y), true) => hit(&self.observation_map(), x, y).cloned(),
             _ => None,
         };
@@ -477,7 +481,8 @@ impl<H: Host> Guard<H> {
             signal.check()?;
             frame.ok_or(GuardError::NoScreen)
         };
-        let unchanged = |g: &Self, frame: &Frame| *frame == *base || (local && g.host.patch_matches(&base, frame, step));
+        let drag = step.drags();
+        let unchanged = |g: &Self, frame: &Frame| *frame == *base || (drag && g.host.path_unchanged(&base, frame, step)) || (local && g.host.patch_matches(&base, frame, step));
         let mut frame = next(self)?;
         let mut same = unchanged(self, &frame);
         if same {

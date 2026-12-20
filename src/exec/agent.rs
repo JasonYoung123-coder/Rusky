@@ -18,7 +18,9 @@ use serde_json::{json, Value};
 use super::guard::{Guard, GuardError, Signal, SETTLE_MS};
 use super::safety::Step;
 use super::{commands, frame, map, native, run, screen, Desktop};
-use crate::model::BATCH;
+
+/// 一次最多几步。和 megaMaster 给 Agent 的说明一致
+const BATCH: usize = 8;
 use crate::voice::Emit;
 
 /// 隔了这么久没动静，就当作新的一轮：旧截图作废，重复记录清掉

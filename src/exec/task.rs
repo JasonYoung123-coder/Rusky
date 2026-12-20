@@ -26,7 +26,7 @@ use crate::voice::Emit;
 pub const ROUNDS: usize = 20;
 /// 一个任务里，没过校验的步骤最多让模型改几次
 const REFUSALS: usize = 3;
-/// 一个任务里，因为画面变了而没做的步骤最多让模型照新截图重来几次
+/// 一个任务里，因为画面变了、或重复了没效果的动作而没做的步骤，最多连续让模型照新截图重来几次
 const MOVED: usize = 3;
 /// 接着上一个任务说（"再加一行""改成红色"）时，带上最近几次的原话和结果；隔久了就不带
 const REMEMBER: usize = 6;
@@ -105,16 +105,15 @@ async fn abortable<T>(work: impl Future<Output = T>, signal: &Signal) -> Option<
     }
 }
 
-/// 模型给的工具参数 → 步骤。最多 BATCH 步，并且要通过和 desktop.run 相同的校验
-pub fn steps_from(arguments: &str) -> anyhow::Result<Vec<Step>> {
+/// 模型给的工具参数 → 步骤和给了多少步。多出 BATCH 的不做（步骤有先后，做前面的总是对的），留下的要通过和 desktop.run 相同的校验
+pub fn steps_from(arguments: &str) -> anyhow::Result<(Vec<Step>, usize)> {
     let v: Value = serde_json::from_str(arguments).map_err(|_| anyhow::anyhow!("模型给的步骤不是合法的 JSON"))?;
     let mut steps: Vec<Step> = serde_json::from_value(v.get("steps").cloned().unwrap_or(Value::Null)).map_err(|_| anyhow::anyhow!("模型给的步骤格式不对"))?;
-    if steps.len() > BATCH {
-        anyhow::bail!("模型一次给了 {} 步，最多 {BATCH} 步", steps.len());
-    }
+    let given = steps.len();
+    steps.truncate(BATCH);
     commands::name_apps(&mut steps);
     run::validate(&steps)?;
-    Ok(steps)
+    Ok((steps, given))
 }
 
 /// 给界面看的一步：模型给的点击带坐标，不是"在鼠标位置"
@@ -140,6 +139,11 @@ fn refusal(reason: &str) -> String {
 /// 第 `done`+1 步动手之前发现画面或前台窗口变了：前面的做了，这一步和后面的都没做
 fn moved(done: usize, total: usize) -> String {
     format!("{done} of {total} steps ran. The target changed before step {}, so it and the rest did not run. Inspect the new image and continue from there.", done + 1)
+}
+
+/// 第 `done`+1 步和上一次没有看到效果的动作一样，没有做
+fn repeated(done: usize, total: usize) -> String {
+    format!("{done} of {total} steps ran. Step {} repeats an action that had no visible effect, so it and the rest did not run. It may already be in effect, such as a tool that is already selected. Go on to the next thing or try another way.", done + 1)
 }
 
 /// 第 `done`+1 步时人开口说了新的话
@@ -292,7 +296,7 @@ fn work(params: &TaskParams, emit: &Emit, data_dir: &Path, asked: &mut Vec<Strin
         if !seen.insert(call.id.clone()) {
             return fail(format!("{label} 重复了同一个请求，已暂停"), round + 1);
         }
-        let steps = match steps_from(&call.arguments) {
+        let (steps, given) = match steps_from(&call.arguments) {
             Ok(s) => s,
             // 整批都没执行。告诉模型哪里不行，让它换个做法；一直改不对就停
             Err(e) => {
@@ -319,7 +323,19 @@ fn work(params: &TaskParams, emit: &Emit, data_dir: &Path, asked: &mut Vec<Strin
         };
         did.extend(steps.iter().take(ran).map(record));
         let feedback = match result {
-            Ok(f) => f,
+            Ok(mut f) => {
+                // 有进展，之前的小磕碰就不算了
+                (refused, changes) = (0, 0);
+                if given > steps.len() {
+                    f.push(format!("Only the first {} of {given} steps were taken.", steps.len()));
+                }
+                f
+            }
+            // 没有做，也不会再做一次：告诉模型，别因为点了一下已经选中的工具就整个停下
+            Err((done, GuardError::NoEffect)) if !signal.aborted() && changes < MOVED => {
+                changes += 1;
+                vec![repeated(done, steps.len())]
+            }
             // 动手之前就发现变了，这一步没做：照新截图重来，要问的会重新问。打到一半换窗口是另一种错误，不重来
             Err((done, GuardError::TargetChanged)) if !signal.aborted() && changes < MOVED => {
                 changes += 1;
@@ -347,17 +363,22 @@ mod tests {
 
     #[test]
     fn steps_from_the_model_are_checked_like_any_other() {
-        let ok = steps_from(r#"{"steps":[{"action":"click","x":500,"y":400,"effect":"none"},{"action":"scroll","dy":3,"effect":"none"}]}"#).unwrap();
+        let ok = steps_from(r#"{"steps":[{"action":"click","x":500,"y":400,"effect":"none"},{"action":"scroll","dy":3,"effect":"none"}]}"#).unwrap().0;
         assert_eq!(ok.len(), 2);
         assert_eq!(ok[0].effect.as_deref(), Some("none"));
         assert!(steps_from("not json").is_err());
         assert!(steps_from(r#"{"steps":"x"}"#).is_err());
         assert!(steps_from(r#"{"steps":[]}"#).is_err());
         assert!(steps_from(r#"{"steps":[{"action":"open","text":"cmd.exe","effect":"run"}]}"#).is_err());
-        let named = steps_from(r#"{"steps":[{"action":"open","text":"记事本","effect":"none"}]}"#).unwrap();
+        let named = steps_from(r#"{"steps":[{"action":"open","text":"记事本","effect":"none"}]}"#).unwrap().0;
         assert_eq!(named[0].text.as_deref(), Some("notepad"));
-        let nine = format!(r#"{{"steps":[{}]}}"#, vec![r#"{"action":"wait","effect":"none"}"#; BATCH + 1].join(","));
-        assert!(steps_from(&nine).is_err());
+        let many = format!(r#"{{"steps":[{}]}}"#, vec![r#"{"action":"wait","effect":"none"}"#; BATCH + 1].join(","));
+        assert_eq!(steps_from(&many).map(|s| (s.0.len(), s.1)).unwrap(), (BATCH, BATCH + 1));
+        let line = |path: &str| steps_from(&format!(r#"{{"steps":[{{"action":"drag","path":{path},"curve":true,"effect":"none"}}]}}"#));
+        assert_eq!(line(r#"[[100,200],{"x":300,"y":400.5}]"#).unwrap().0[0].path, Some(vec![[100.0, 200.0], [300.0, 400.5]]));
+        for bad in ["[]", "[[1,2]]", "[[1,2],[3]]", "[[1,2],[3,1200]]", "null"] {
+            assert!(line(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -26,14 +26,39 @@ pub struct Step {
     pub h: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// 拖动经过的点（0–1000），第一个点按下、最后一个点松开。写成 {x,y} 或 [x,y] 都行
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "points")]
+    pub path: Option<Vec<[f64; 2]>>,
+    /// 拖动时用平滑曲线穿过这些点
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve: Option<bool>,
     /// 模型自己声明的后果：none / pay / delete / run / send / move / agree
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect: Option<String>,
 }
 
+fn points<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<[f64; 2]>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum P {
+        Pair([f64; 2]),
+        Named { x: f64, y: f64 },
+    }
+    let list = Option::<Vec<P>>::deserialize(d)?;
+    Ok(list.map(|l| l.into_iter().map(|p| match p { P::Pair(p) => p, P::Named { x, y } => [x, y] }).collect()))
+}
+
 impl Step {
     pub fn is_click(&self) -> bool {
         self.action.contains("click")
+    }
+    /// 鼠标键会落在画面上某个位置的动作。拖动的 x、y 是起点
+    pub fn aims(&self) -> bool {
+        self.is_click() || self.drags()
+    }
+    /// 按住左键移动的动作：拖动，或照一幅图逐笔画
+    pub fn drags(&self) -> bool {
+        matches!(self.action.as_str(), "drag" | "sketch")
     }
     fn text(&self) -> &str {
         self.text.as_deref().unwrap_or("")
@@ -194,6 +219,11 @@ fn key(step: &Step, app: Option<&App>, mac: bool) -> Option<&'static str> {
     if EDITING.is_match(&chord) || COMMANDS.is_match(&chord) { None } else { Some("unknown") }
 }
 
+/// 在桌面和文件夹窗口里拖动就是移动文件，不管模型怎么说
+pub fn moves_files(app_id: &str) -> bool {
+    FILES.is_match(app_id)
+}
+
 /// 这一步做错了会付出什么代价：pay / delete / run / send / record / move / agree / unknown，没有代价返回 None。
 /// `item_name` 是点击目标控件的名字（来自本机 UIA）；`mac` 只给移植过来的测试用。
 pub fn cost_on(step: &Step, item_name: Option<&str>, has_item: bool, app: Option<&App>, mac: bool) -> Option<&'static str> {
@@ -206,7 +236,7 @@ pub fn cost_on(step: &Step, item_name: Option<&str>, has_item: bool, app: Option
             found.push(d);
         }
     }
-    if step.action == "click" || step.action == "double_click" {
+    if matches!(step.action.as_str(), "click" | "double_click" | "drag" | "sketch") {
         if let Some(kind) = named(item_name) {
             found.push(kind);
         } else if !has_item && step.effect.as_deref() != Some("none") {
@@ -233,7 +263,7 @@ pub fn cost(step: &Step, item_name: Option<&str>, app: Option<&App>) -> Option<&
 
 /// 付款、删除、执行命令，以及说不出名字的点击，需要人亲手确认（视频里的声音说"允许"不能代替）
 pub fn needs_hand(step: &Step, kind: Option<&str>, has_item: bool) -> bool {
-    matches!(kind, Some("pay" | "delete" | "run" | "unknown")) || (step.is_click() && !has_item)
+    matches!(kind, Some("pay" | "delete" | "run" | "unknown")) || (step.aims() && !has_item)
 }
 
 static SAFE_KEY: LazyLock<Regex> = LazyLock::new(|| {
@@ -242,7 +272,7 @@ static SAFE_KEY: LazyLock<Regex> = LazyLock::new(|| {
 
 /// 需要先给人看一眼的动作。控件名字来自目标程序，不能证明意图，所以点击一律要看。
 pub fn needs_review(step: &Step) -> bool {
-    if step.is_click() {
+    if step.aims() {
         return true;
     }
     if step.action == "press" {
@@ -257,7 +287,7 @@ pub fn needs_review(step: &Step) -> bool {
 
 /// 会改变屏幕状态的动作
 pub fn mutates(step: &Step) -> bool {
-    step.is_click() || matches!(step.action.as_str(), "type" | "press" | "scroll" | "open")
+    step.aims() || matches!(step.action.as_str(), "type" | "press" | "scroll" | "open")
 }
 
 /// 动作的"签名"，用来判断是不是在重复上一次没有效果的动作
@@ -275,6 +305,9 @@ pub fn signature(step: &Step, target: Option<(&str, &str)>) -> Signature {
             (None, Some(x), Some(y)) if x.is_finite() && y.is_finite() => Signature::Point { action: step.action.clone(), x, y },
             _ => Signature::Key(serde_json::json!([step.action]).to_string()),
         };
+    }
+    if step.drags() {
+        return Signature::Key(serde_json::json!([step.action, step.path, step.text]).to_string());
     }
     if step.action == "scroll" {
         return Signature::Key(serde_json::json!([step.action, step.dy]).to_string());
@@ -353,6 +386,20 @@ mod tests {
         ] {
             assert_eq!(cost(&step, None, Some(&browser)), None, "{step:?}");
         }
+    }
+
+    #[test]
+    fn dragging_is_treated_like_clicking() {
+        let drag = |effect: Option<&str>| Step { action: "drag".into(), x: Some(5.0), y: Some(5.0), path: Some(vec![[5.0, 5.0], [9.0, 9.0]]), effect: effect.map(Into::into), ..Default::default() };
+        assert!(needs_review(&drag(None)) && mutates(&drag(None)) && !drag(None).is_click());
+        assert_eq!(cost(&drag(Some("none")), None, None), None);
+        assert_eq!(cost(&drag(None), None, None), Some("unknown"));
+        assert_eq!(cost(&drag(Some("move")), None, None), Some("move"));
+        assert!(needs_hand(&drag(None), None, false));
+        assert!(moves_files("explorer.exe") && !moves_files("mspaint.exe"));
+        let other = Step { path: Some(vec![[5.0, 5.0], [9.0, 10.0]]), ..drag(None) };
+        assert!(!repeats(&signature(&drag(None), None), Some(&signature(&other, None))));
+        assert!(repeats(&signature(&drag(None), None), Some(&signature(&drag(None), None))));
     }
 
     #[test]
