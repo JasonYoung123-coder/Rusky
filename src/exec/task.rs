@@ -15,7 +15,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::guard::{Guard, Signal};
+use super::agent::types_first;
+use super::guard::{Guard, GuardError, Signal, SETTLE_MS};
 use super::safety::Step;
 use super::{commands, frame, native, run, screen};
 use crate::keystore;
@@ -25,6 +26,8 @@ use crate::voice::Emit;
 pub const ROUNDS: usize = 20;
 /// 一个任务里，没过校验的步骤最多让模型改几次
 const REFUSALS: usize = 3;
+/// 一个任务里，因为画面变了而没做的步骤最多让模型照新截图重来几次
+const MOVED: usize = 3;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,6 +91,11 @@ fn refusal(reason: &str) -> String {
     format!("None of these steps ran. {reason}. Use only the listed actions, app IDs and supported keys, or find another way.")
 }
 
+/// 第 `done`+1 步动手之前发现画面或前台窗口变了：前面的做了，这一步和后面的都没做
+fn moved(done: usize, total: usize) -> String {
+    format!("{done} of {total} steps ran. The target changed before step {}, so it and the rest did not run. Inspect the new image and continue from there.", done + 1)
+}
+
 /// 上一轮的截图和控件提示已经用过了，只留下第一段文字，省流量也省模型的上下文
 fn forget_picture(messages: &mut [Value]) {
     if let Some(content) = messages.last_mut().and_then(|m| m.get_mut("content")).and_then(Value::as_array_mut) {
@@ -128,6 +136,7 @@ pub fn task(params: TaskParams, emit: Emit, data_dir: &Path) -> Value {
     };
     let mut messages = vec![json!({ "role": "system", "content": format!("{}{}", model::instructions(), native::clock()) })];
     let mut refused = 0;
+    let mut changes = 0;
     let mut seen = HashSet::new();
     let mut marks = Vec::new();
     for round in 0..ROUNDS {
@@ -135,9 +144,14 @@ pub fn task(params: TaskParams, emit: Emit, data_dir: &Path) -> Value {
             return stopped(round);
         }
         progress(round, "look", None);
-        let Some(shot) = g.take_frame().or_else(|| screen::capture().map(Arc::new)) else {
+        // 不用上一步刚做完那一瞬间的画面：界面可能还没画完，模型会看到旧内容，下一步也会被判成"目标变了"
+        if round > 0 {
+            std::thread::sleep(Duration::from_millis(SETTLE_MS));
+        }
+        let Some(shot) = screen::capture().map(Arc::new) else {
             return fail("截图失败", round);
         };
+        let window = native::foreground();
         let hint = g.observe(Some(shot.clone()), params.share_controls);
         let picture = format!("data:image/png;base64,{}", frame::base64(&frame::png(&shot)));
         let words = if round == 0 { text.clone() } else { "Updated screen after your actions.".to_string() };
@@ -186,8 +200,19 @@ pub fn task(params: TaskParams, emit: Emit, data_dir: &Path) -> Value {
             }
         };
         progress(round, "act", Some(steps.iter().map(describe).collect()));
-        let feedback = match run::batch(&mut g, &steps, bounds, false, &mut marks, &emit) {
+        // 打字和按键会落到前台窗口，所以它必须还是截图里的那个
+        let result = if types_first(&steps) && native::foreground() != window {
+            Err((0, GuardError::TargetChanged))
+        } else {
+            run::batch(&mut g, &steps, bounds, false, &mut marks, &emit)
+        };
+        let feedback = match result {
             Ok(f) => f,
+            // 动手之前就发现变了，这一步没做：照新截图重来，要问的会重新问。打到一半换窗口是另一种错误，不重来
+            Err((done, GuardError::TargetChanged)) if !signal.aborted() && changes < MOVED => {
+                changes += 1;
+                vec![moved(done, steps.len())]
+            }
             Err((_, e)) => {
                 // 只有按了停止才算"已停止"；人选了不允许、人接管了键盘鼠标，照实报原因
                 let (error, _) = run::failure(&g, &e);
@@ -233,6 +258,12 @@ mod tests {
         let e = steps_from(r#"{"steps":[{"action":"press","text":"f5","effect":"none"}]}"#).unwrap_err();
         let t = refusal(&e.to_string());
         assert!(t.starts_with("None of these steps ran.") && t.contains("f5"), "{t}");
+    }
+
+    #[test]
+    fn a_moved_target_tells_what_ran() {
+        let t = moved(1, 3);
+        assert!(t.starts_with("1 of 3 steps ran.") && t.contains("before step 2"), "{t}");
     }
 
     #[test]

@@ -186,6 +186,34 @@ fn failed(e: anyhow::Error) -> GuardError {
     GuardError::Takeover(Pause::Failed(e.to_string()))
 }
 
+/// 窗口出来并且画完了吗：前台换成了新窗口，而且它连续两次截图没有变化
+fn opened(from: isize, now: isize, still: bool, waited: Duration) -> bool {
+    // 程序本来就在前台、或者没能到前台时，等不到"换窗口"，等够了也算
+    still && (now != from || waited >= Duration::from_millis(1800))
+}
+
+/// 打开程序后等它的窗口出来、画稳，最多 4 秒。太早截图的话，模型会照着半成品画面给步骤，接着就会被判成"目标变了"
+fn wait_opened(from: isize, signal: &Signal) {
+    let t = Instant::now();
+    sleep(400);
+    let mut last = (native::foreground(), super::screen::capture());
+    while t.elapsed() < Duration::from_secs(4) && !signal.aborted() {
+        sleep(150);
+        let now = (native::foreground(), super::screen::capture());
+        let still = last.0 == now.0 && match (&last.1, &now.1) {
+            (Some(a), Some(b)) => super::screen::display_bounds()
+                .zip(native::foreground_rect())
+                .and_then(|(d, w)| super::frame::area(a, d, w))
+                .is_some_and(|part| super::frame::area_matches(a, b, part)),
+            _ => false,
+        };
+        if opened(from, now.0, still, t.elapsed()) {
+            return;
+        }
+        last = now;
+    }
+}
+
 fn step(g: &mut Guard<Desktop>, s: &Step, more: bool, bounds: Bounds, require_review: bool, marks: &mut Vec<Mark>) -> Result<String, GuardError> {
     // 标记只画在浮层上，不碰桌面，不用过门控；同一个任务里的标记叠在一起显示
     let mark = match s.action.as_str() {
@@ -248,9 +276,9 @@ fn step(g: &mut Guard<Desktop>, s: &Step, more: bool, bounds: Bounds, require_re
         "open" => {
             hands_off(false)?;
             let (target, args) = commands::open_target(text).ok_or(GuardError::TargetChanged)?;
+            let from = native::foreground();
             native::open(target, args).map_err(failed)?;
-            // 程序窗口出来要一会儿，等一下再看画面
-            sleep(700);
+            wait_opened(from, &g.signal());
         }
         _ => {
             sleep(400);
@@ -283,7 +311,7 @@ pub(super) fn register(signal: Signal) -> Option<Running> {
 /// 真实桌面：要确认的动作推给 megaMaster 的审批面板
 pub(super) fn desktop(mode: &str, emit: &Emit) -> Desktop {
     let em = emit.clone();
-    Desktop { approver: Box::new(move |p| ask(&em, p)), mode: ReviewMode::parse(mode), front_only: false }
+    Desktop { approver: Box::new(move |p| ask(&em, p)), mode: ReviewMode::parse(mode) }
 }
 
 /// 执行一批步骤，返回每一步给模型的反馈；画面没变（unverified）时跳过这批剩下的。
@@ -348,6 +376,15 @@ mod tests {
 
     fn s(action: &str) -> Step {
         Step { action: action.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn an_opened_window_is_ready_once_it_is_still() {
+        let ms = Duration::from_millis;
+        assert!(opened(1, 2, true, ms(600)));
+        assert!(!opened(1, 2, false, ms(600)));
+        assert!(!opened(1, 1, true, ms(600)));
+        assert!(opened(1, 1, true, ms(1800)));
     }
 
     #[test]

@@ -286,8 +286,6 @@ pub fn controls_probe(delay: u64, repeat: usize, press: Option<String>) -> anyho
 pub struct Desktop {
     pub approver: Box<dyn Fn(&guard::Proposal) -> bool + Send>,
     pub mode: guard::ReviewMode,
-    /// 外部 Agent：打字、按键只比对前台窗口那一块。Agent 自己的终端就在屏幕上，整张画面一直在变
-    pub front_only: bool,
 }
 
 #[cfg(windows)]
@@ -318,9 +316,11 @@ impl guard::Host for Desktop {
         self.mode
     }
     fn patch_matches(&self, old: &frame::Frame, current: &frame::Frame, step: &safety::Step) -> bool {
-        if !self.front_only || step.is_click() {
+        if step.is_click() {
             return frame::patch_matches(old, current, step);
         }
+        // 打字、按键只比对前台窗口那一块：别的窗口、任务栏、megaMaster 自己的进度文字一直在变，
+        // 比整张画面会次次误判成"目标变了"。窗口有没有换另外按句柄核对
         // 打开固定的程序不落在任何窗口上，没有目标可比
         if step.action == "open" {
             return true;
@@ -329,7 +329,7 @@ impl guard::Host for Desktop {
         part.is_some_and(|p| frame::area_matches(old, current, p))
     }
     fn settles(&self) -> bool {
-        self.front_only
+        true
     }
     fn show_label(&self, label: &str, x: i64, y: i64) {
         overlay::show(vec![overlay::Mark::Label { x: x as f64, y: y as f64, text: label.into() }]);
@@ -505,7 +505,7 @@ mod live {
                 // 只允许无害的"下一步"
                 name == "下一步"
             }),
-            mode: ReviewMode::All, front_only: false,
+            mode: ReviewMode::All,
         };
         let mut g = Guard::new(desktop);
         let t = std::time::Instant::now();

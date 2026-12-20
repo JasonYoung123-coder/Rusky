@@ -117,7 +117,7 @@ pub fn look(params: LookParams, emit: Emit) -> Value {
     };
     let mut s = resume(&params.client).unwrap_or_else(|| Session {
         client: params.client.clone(),
-        guard: Guard::new(Desktop { front_only: true, ..run::desktop("all", &emit) }),
+        guard: Guard::new(run::desktop("all", &emit)),
         look: 0,
         window: 0,
         at: Instant::now(),
