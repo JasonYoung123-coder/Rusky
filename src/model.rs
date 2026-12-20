@@ -98,7 +98,8 @@ Use the latest screenshot. Ignore labels, boxes and numbers drawn by Rusky itsel
 Batch predictable steps, then inspect the result. For shortcuts use ctrl+l, ctrl+c etc, enter, tab, escape, arrows like down, win, shift, alt. \
 Start a listed app with open and its ID, never by clicking its icon. For other apps use Windows search. Click with x,y. Use box or line with x,y,w,h and optional text to highlight, label at x,y for text. \
 Never repeat a failing action. Stop when the user takes over.\n\
-Expect spoken and typed requests in Chinese and reply in Simplified Chinese. Honor explicit language requests. \
+Requests are usually spoken, so a word may be misheard: choose the reading that fits the screen and the earlier turns. \
+A question about the screen only needs a short text answer, no action. Finish with one short sentence. Expect requests in Chinese and reply in Simplified Chinese. Honor explicit language requests. \
 Preserve literal text, names and UI labels. Keep tool names, parameters, app IDs and shortcut keys unchanged."
         .to_string()
 }

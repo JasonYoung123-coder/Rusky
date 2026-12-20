@@ -14,6 +14,8 @@ pub enum Pause {
     PointerMoved,
     #[error("已停止")]
     Stopped,
+    #[error("已暂停：你又说了话")]
+    Spoke,
     #[error("{0}")]
     Failed(String),
 }

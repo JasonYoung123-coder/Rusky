@@ -114,9 +114,14 @@ impl Manager {
         *slot = Some(Active { id: id.clone(), source: source.into(), stop: Some(tx) });
         drop(slot);
         let me = self.clone();
+        // 桌面任务看到有人在说话就先停手
+        let speaking = crate::exec::talk::speaking();
+        // 对着哪个程序说的，按开口那一刻算：megaMaster 据此决定是听写还是操作电脑
+        let front = crate::exec::front_pid();
         let (id2, source2) = (id.clone(), source.to_string());
         tokio::spawn(async move {
-            run(&id2, &source2, cfg, auth, rx, me.emit.clone()).await;
+            run(&id2, &source2, front, cfg, auth, rx, me.emit.clone()).await;
+            drop(speaking);
             let mut slot = me.active.lock().unwrap();
             if slot.as_ref().is_some_and(|a| a.id == id2) {
                 *slot = None;
@@ -173,7 +178,7 @@ async fn join_opt(h: &mut Option<ConnectTask>) -> anyhow::Result<Session> {
 
 const MIN_MS: f64 = 300.0;
 
-async fn run(id: &str, source: &str, cfg: VoiceConfig, auth: Option<Auth>, mut stop_rx: oneshot::Receiver<Stop>, emit: Emit) {
+async fn run(id: &str, source: &str, front: Option<u32>, cfg: VoiceConfig, auth: Option<Auth>, mut stop_rx: oneshot::Receiver<Stop>, emit: Emit) {
     let t0 = Instant::now();
     let ms = |t: Instant| t.saturating_duration_since(t0).as_secs_f64() * 1000.0;
     let state = |s: &str, extra: Value| {
@@ -187,12 +192,12 @@ async fn run(id: &str, source: &str, cfg: VoiceConfig, auth: Option<Auth>, mut s
     let mic = match Mic::start(cfg.device.clone(), frag_tx) {
         Ok(m) => m,
         Err(e) => {
-            emit("voice.final", json!({ "id": id, "source": source, "text": "", "error": format!("打不开麦克风：{e:#}") }));
+            emit("voice.final", json!({ "id": id, "source": source, "frontPid": front, "text": "", "error": format!("打不开麦克风：{e:#}") }));
             state("idle", json!({}));
             return;
         }
     };
-    state("listening", json!({ "device": mic.info.device }));
+    state("listening", json!({ "device": mic.info.device, "frontPid": front }));
 
     // 2. 同时连豆包
     let doubao_cfg = auth.clone().map(|a| DoubaoConfig { endpoint: cfg.endpoint(), auth: a, resource_id: cfg.resource_id.clone() });
@@ -368,7 +373,7 @@ async fn run(id: &str, source: &str, cfg: VoiceConfig, auth: Option<Auth>, mut s
     emit(
         "voice.final",
         json!({
-            "id": id, "source": source, "text": text.trim(), "engine": engine, "error": error,
+            "id": id, "source": source, "frontPid": front, "text": text.trim(), "engine": engine, "error": error,
             "fallbackFrom": if engine == "whisper" { doubao_err } else { None },
             "audioMs": audio_ms.round(), "connectMs": connect_ms.map(f64::round), "firstTextMs": first_text_ms.map(f64::round),
             "tailMs": tail_ms.map(f64::round), "logId": log_id,

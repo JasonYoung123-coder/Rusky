@@ -46,6 +46,16 @@ pub fn set_key(vk: u32) {
     HELD.store(false, Ordering::SeqCst);
 }
 
+/// 说话热键正按着。钩子在按键生效之前就记下，所以不会有"键按下了但这里还不知道"的空档
+pub fn held() -> bool {
+    HELD.load(Ordering::SeqCst)
+}
+
+/// 按着热键时又按了别的键：是在用快捷键，不是说话
+pub fn chord() -> bool {
+    held() && INTERRUPTED.load(Ordering::SeqCst)
+}
+
 fn send(e: HotkeyEvent) {
     if let Some(tx) = SINK.get() {
         let _ = tx.send(e);
@@ -141,9 +151,12 @@ mod tests {
         on_key(0xA3, false, false);
         on_key(0xA3, true, true); // 注入的按键
         on_key(0xA3, true, false);
+        assert!(held() && !chord());
         on_key(0x43, true, false); // 右 Ctrl + C
+        assert!(chord());
         on_key(0x44, true, false);
         on_key(0xA3, false, false);
+        assert!(!held() && !chord());
         set_key(0);
         on_key(0xA3, true, false);
         let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();

@@ -242,8 +242,14 @@ fn call(st: &Arc<State>, method: &str, params: Value) -> Result<Value> {
         "voice.cancel" => Ok(json!({ "canceled": st.voice.cancel(None) })),
         "desktop.front" => Ok(crate::exec::front()),
         "desktop.snapshot" => Ok(crate::exec::snapshot()),
-        "desktop.run" => crate::exec::run_desktop(params, st.emit.clone()),
-        "desktop.task" => crate::exec::run_task(params, st.emit.clone(), &st.data_dir),
+        "desktop.run" => {
+            crate::exec::talk::placed();
+            crate::exec::run_desktop(params, st.emit.clone())
+        }
+        "desktop.task" => {
+            crate::exec::talk::placed();
+            crate::exec::run_task(params, st.emit.clone(), &st.data_dir)
+        }
         "desktop.agent.look" => crate::exec::agent_look(params, st.emit.clone()),
         "desktop.agent.act" => crate::exec::agent_act(params, st.emit.clone()),
         // 模型密钥只进不出：界面能存、能删、能看存了哪些服务商，看不到密钥本身
@@ -258,7 +264,17 @@ fn call(st: &Arc<State>, method: &str, params: Value) -> Result<Value> {
             keystore::model::clear(&st.data_dir, provider)?;
             Ok(json!({ "saved": keystore::model::saved(&st.data_dir) }))
         }
-        "desktop.answer" => crate::exec::answer(&params),
+        "desktop.answer" => {
+            let r = crate::exec::answer(&params);
+            crate::exec::talk::placed();
+            r
+        }
+        // 任务执行中又说了一句：交给正在做的任务。没有任务在听时 accepted 为 false
+        "desktop.say" => {
+            let accepted = crate::exec::talk::say(params.get("text").and_then(Value::as_str).unwrap_or(""));
+            crate::exec::talk::placed();
+            Ok(json!({ "accepted": accepted }))
+        }
         "desktop.cancel" => Ok(crate::exec::cancel()),
         "desktop.match" => crate::exec::command_match(&params),
         "ping" => Ok(json!("pong")),

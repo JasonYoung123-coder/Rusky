@@ -19,6 +19,8 @@ use super::guard::{Guard, GuardError, Proposal, ReviewMode, Signal};
 use super::map::Bounds;
 use super::safety::Step;
 use super::takeover::{self, Pause, Point};
+use super::talk;
+use crate::hotkey;
 use super::overlay::{self, Mark};
 use super::{commands, keys, native, screen, Desktop};
 use crate::voice::Emit;
@@ -156,11 +158,15 @@ fn ask(emit: &Emit, p: &Proposal) -> bool {
     let (tx, rx) = mpsc::channel();
     PENDING.lock().unwrap().insert(id, tx);
     emit("desktop.proposal", describe(id, p));
-    let deadline = Instant::now() + ANSWER_WAIT;
+    let mut deadline = Instant::now() + ANSWER_WAIT;
     let allowed = loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(a) => break a,
+            // 说了新的话：这个问题作废
+            Err(RecvTimeoutError::Timeout) if talk::said() => break false,
             Err(RecvTimeoutError::Timeout) if !p.signal.aborted() && Instant::now() < deadline => {}
+            // 正在说话（可能就是在说"允许"）：等他说完
+            Err(RecvTimeoutError::Timeout) if !p.signal.aborted() && !talk::quiet() => deadline = Instant::now() + Duration::from_secs(1),
             Err(_) => break false,
         }
     };
@@ -173,12 +179,28 @@ fn sleep(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
-/// 人一按键就让路
+/// 人一按键就让路。按着说话热键不算接管：等他说完，说了新的话就不再照旧的步骤做
 fn hands_off(_after_review: bool) -> Result<(), Pause> {
-    if takeover::typing(&native::held) {
-        Err(Pause::TookControl)
-    } else {
-        Ok(())
+    loop {
+        while !talk::quiet() {
+            if hotkey::chord() {
+                return Err(Pause::TookControl);
+            }
+            if CURRENT.lock().unwrap().as_ref().is_some_and(Signal::aborted) {
+                return Err(Pause::Stopped);
+            }
+            sleep(30);
+        }
+        if talk::said() {
+            return Err(Pause::Spoke);
+        }
+        if !takeover::typing(&native::held) {
+            return Ok(());
+        }
+        // 刚好在这一瞬间按下了说话热键：回去等
+        if !hotkey::held() {
+            return Err(Pause::TookControl);
+        }
     }
 }
 

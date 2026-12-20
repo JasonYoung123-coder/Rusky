@@ -9,8 +9,8 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use super::agent::types_first;
 use super::guard::{Guard, GuardError, Signal, SETTLE_MS};
 use super::safety::Step;
-use super::{commands, frame, native, run, screen};
+use super::{commands, frame, native, run, screen, talk};
 use crate::keystore;
 use crate::model::{self, Client, ModelConfig, BATCH};
 use crate::voice::Emit;
@@ -28,6 +28,52 @@ pub const ROUNDS: usize = 20;
 const REFUSALS: usize = 3;
 /// 一个任务里，因为画面变了而没做的步骤最多让模型照新截图重来几次
 const MOVED: usize = 3;
+/// 接着上一个任务说（"再加一行""改成红色"）时，带上最近几次的原话和结果；隔久了就不带
+const REMEMBER: usize = 6;
+const REMEMBER_FOR: Duration = Duration::from_secs(600);
+
+/// 一次任务：人说了什么，做了什么、答了什么。只在内存里，不带截图
+struct Turn {
+    at: Instant,
+    asked: String,
+    outcome: String,
+}
+
+static TURNS: Mutex<Vec<Turn>> = Mutex::new(Vec::new());
+
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max { s.to_string() } else { s.chars().take(max).collect::<String>() + "…" }
+}
+
+/// 最近几次任务，写在这次要求的前面。不写成模型自己说过的话：那样它会照着"做过什么"的格式回答，而不动手
+fn earlier(turns: &[Turn], now: Instant) -> String {
+    let fresh: Vec<&Turn> = turns.iter().filter(|t| now.saturating_duration_since(t.at) < REMEMBER_FOR).collect();
+    let lines: Vec<String> =
+        fresh[fresh.len().saturating_sub(REMEMBER)..].iter().map(|t| format!("- Asked: {}\n  Result: {}", clip(&t.asked, 500), t.outcome)).collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!("Earlier requests, already handled. Use them only to understand what this request refers to, never repeat them:\n{}\n\nThe request now: ", lines.join("\n"))
+}
+
+/// 这次任务的结果，给下一次任务看
+fn outcome(did: &[String], result: &Value) -> String {
+    let done = if did.is_empty() { String::new() } else { format!("did {}. ", clip(&did.join("; "), 800)) };
+    let end = match (result["ok"] == true, result["cancelled"] == true) {
+        (true, _) => result["answer"].as_str().unwrap_or("").to_string(),
+        (_, true) => "(The user stopped this task.)".into(),
+        _ => format!("(Not finished: {})", result["error"].as_str().unwrap_or("unknown")),
+    };
+    done + &clip(&end, 800)
+}
+
+/// 做过的一步，记给下一次任务看；打的字写出来，"再来一遍"才知道是什么
+fn record(step: &Step) -> String {
+    match step.action.as_str() {
+        "type" => format!("typed \"{}\"", clip(step.text.as_deref().unwrap_or(""), 200)),
+        _ => describe(step),
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,11 +97,11 @@ fn stopped(rounds: usize) -> Value {
     json!({ "ok": false, "error": "已停止", "rounds": rounds, "cancelled": true })
 }
 
-/// 等待期间每 100 毫秒看一眼停止开关
+/// 等待期间每 100 毫秒看一眼停止开关，以及人有没有说新的话
 async fn abortable<T>(work: impl Future<Output = T>, signal: &Signal) -> Option<T> {
     tokio::select! {
         r = work => Some(r),
-        _ = async { while !signal.aborted() { tokio::time::sleep(Duration::from_millis(100)).await } } => None,
+        _ = async { while !signal.aborted() && !talk::said() { tokio::time::sleep(Duration::from_millis(100)).await } } => None,
     }
 }
 
@@ -96,6 +142,11 @@ fn moved(done: usize, total: usize) -> String {
     format!("{done} of {total} steps ran. The target changed before step {}, so it and the rest did not run. Inspect the new image and continue from there.", done + 1)
 }
 
+/// 第 `done`+1 步时人开口说了新的话
+fn interrupted(done: usize, total: usize) -> String {
+    format!("{done} of {total} steps ran. The user spoke during step {}, so it may be partly done and the rest did not run.", done + 1)
+}
+
 /// 上一轮的截图和控件提示已经用过了，只留下第一段文字，省流量也省模型的上下文
 fn forget_picture(messages: &mut [Value]) {
     if let Some(content) = messages.last_mut().and_then(|m| m.get_mut("content")).and_then(Value::as_array_mut) {
@@ -103,8 +154,31 @@ fn forget_picture(messages: &mut [Value]) {
     }
 }
 
+/// 这一轮给模型的话：人刚说的优先，否则只是"画面更新了"
+fn words(round: usize, goal: &str, said: &[String]) -> String {
+    match (round, said.is_empty()) {
+        (0, _) => goal.to_string(),
+        (_, true) => "Updated screen after your actions.".to_string(),
+        _ => format!("The user just said: {}\nThis takes priority over what you were doing. Here is the current screen.", said.join("\n")),
+    }
+}
+
 pub fn task(params: TaskParams, emit: Emit, data_dir: &Path) -> Value {
-    let text = params.text.trim().to_string();
+    let mut asked = vec![params.text.trim().to_string()];
+    let mut did = Vec::new();
+    let result = work(&params, &emit, data_dir, &mut asked, &mut did);
+    // 一轮都没做（没填密钥、已有任务在做……）的不记
+    if result["rounds"].as_u64().unwrap_or(0) > 0 {
+        let mut turns = TURNS.lock().unwrap();
+        turns.push(Turn { at: Instant::now(), asked: asked.join("\n"), outcome: outcome(&did, &result) });
+        let extra = turns.len().saturating_sub(REMEMBER);
+        turns.drain(..extra);
+    }
+    result
+}
+
+fn work(params: &TaskParams, emit: &Emit, data_dir: &Path, asked: &mut Vec<String>, did: &mut Vec<String>) -> Value {
+    let text = asked[0].clone();
     if text.is_empty() || text.chars().count() > 2000 {
         return fail("任务要在 1–2000 字之间", 0);
     }
@@ -121,11 +195,12 @@ pub fn task(params: TaskParams, emit: Emit, data_dir: &Path) -> Value {
         Ok(c) => c,
         Err(_) => return fail("建立网络连接失败", 0),
     };
-    let mut g = Guard::new(run::desktop(&params.mode, &emit));
+    let mut g = Guard::new(run::desktop(&params.mode, emit));
     let signal = g.signal();
     let Some(_running) = run::register(signal.clone()) else {
         return fail("已有桌面任务在执行", 0);
     };
+    let _open = talk::open();
     commands::reset();
     let Some(bounds) = screen::display_bounds() else {
         return fail("读不到主显示器", 0);
@@ -135,14 +210,30 @@ pub fn task(params: TaskParams, emit: Emit, data_dir: &Path) -> Value {
         emit("desktop.task", json!({ "round": round + 1, "phase": phase, "steps": steps }));
     };
     let mut messages = vec![json!({ "role": "system", "content": format!("{}{}", model::instructions(), native::clock()) })];
+    let text = earlier(&TURNS.lock().unwrap(), Instant::now()) + &text;
     let mut refused = 0;
     let mut changes = 0;
     let mut seen = HashSet::new();
     let mut marks = Vec::new();
-    for round in 0..ROUNDS {
+    let mut left = ROUNDS;
+    let mut rounds = 0;
+    while left > 0 {
+        let round = rounds;
+        rounds += 1;
+        // 正在说话就等他说完再看屏幕
+        while !talk::quiet() && !signal.aborted() {
+            std::thread::sleep(Duration::from_millis(30));
+        }
         if signal.aborted() {
             return stopped(round);
         }
+        let said = talk::take();
+        if !said.is_empty() {
+            // 新的要求重新计轮数，之前试错的次数也不算了
+            asked.extend(said.iter().cloned());
+            (left, refused, changes) = (ROUNDS, 0, 0);
+        }
+        left -= 1;
         progress(round, "look", None);
         // 不用上一步刚做完那一瞬间的画面：界面可能还没画完，模型会看到旧内容，下一步也会被判成"目标变了"
         if round > 0 {
@@ -154,8 +245,7 @@ pub fn task(params: TaskParams, emit: Emit, data_dir: &Path) -> Value {
         let window = native::foreground();
         let hint = g.observe(Some(shot.clone()), params.share_controls);
         let picture = format!("data:image/png;base64,{}", frame::base64(&frame::png(&shot)));
-        let words = if round == 0 { text.clone() } else { "Updated screen after your actions.".to_string() };
-        let mut content = vec![json!({ "type": "text", "text": words })];
+        let mut content = vec![json!({ "type": "text", "text": words(round, &text, &said) })];
         if !hint.is_empty() {
             content.push(json!({ "type": "text", "text": hint }));
         }
@@ -164,7 +254,12 @@ pub fn task(params: TaskParams, emit: Emit, data_dir: &Path) -> Value {
 
         progress(round, "think", None);
         let reply = match handle.block_on(abortable(client.chat(&messages), &signal)) {
-            None => return stopped(round),
+            None if signal.aborted() => return stopped(round),
+            // 等回复时人又说了话：这次的回复不要了，连同新的话重新问
+            None => {
+                forget_picture(&mut messages);
+                continue;
+            }
             Some(Err(e)) => return fail(e.to_string(), round + 1),
             Some(Ok(r)) => r,
         };
@@ -175,6 +270,18 @@ pub fn task(params: TaskParams, emit: Emit, data_dir: &Path) -> Value {
             let answer = reply.content.as_deref().unwrap_or("").trim();
             if answer.is_empty() {
                 return fail(format!("{label} 没有给出回答"), round + 1);
+            }
+            // 话音刚落：接着做，不收尾
+            while !talk::quiet() && !signal.aborted() {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            if signal.aborted() {
+                return stopped(round + 1);
+            }
+            if !talk::finish() {
+                forget_picture(&mut messages);
+                messages.push(reply.message);
+                continue;
             }
             return json!({ "ok": true, "answer": answer, "rounds": round + 1 });
         }
@@ -204,8 +311,13 @@ pub fn task(params: TaskParams, emit: Emit, data_dir: &Path) -> Value {
         let result = if types_first(&steps) && native::foreground() != window {
             Err((0, GuardError::TargetChanged))
         } else {
-            run::batch(&mut g, &steps, bounds, false, &mut marks, &emit)
+            run::batch(&mut g, &steps, bounds, false, &mut marks, emit)
         };
+        let ran = match &result {
+            Ok(f) => f.len(),
+            Err((done, _)) => *done,
+        };
+        did.extend(steps.iter().take(ran).map(record));
         let feedback = match result {
             Ok(f) => f,
             // 动手之前就发现变了，这一步没做：照新截图重来，要问的会重新问。打到一半换窗口是另一种错误，不重来
@@ -213,6 +325,8 @@ pub fn task(params: TaskParams, emit: Emit, data_dir: &Path) -> Value {
                 changes += 1;
                 vec![moved(done, steps.len())]
             }
+            // 人开口说了新的要求：剩下的不做了，照新的来
+            Err((done, _)) if !signal.aborted() && talk::said() => vec![interrupted(done, steps.len())],
             Err((_, e)) => {
                 // 只有按了停止才算"已停止"；人选了不允许、人接管了键盘鼠标，照实报原因
                 let (error, _) = run::failure(&g, &e);
@@ -264,6 +378,35 @@ mod tests {
     fn a_moved_target_tells_what_ran() {
         let t = moved(1, 3);
         assert!(t.starts_with("1 of 3 steps ran.") && t.contains("before step 2"), "{t}");
+    }
+
+    #[test]
+    fn the_next_task_knows_what_happened() {
+        let typed = Step { action: "type".into(), text: Some("2026-12-20".into()), ..Default::default() };
+        let did = vec![record(&Step { action: "open".into(), text: Some("notepad".into()), ..Default::default() }), record(&typed)];
+        let o = outcome(&did, &json!({ "ok": true, "answer": "写好了" }));
+        assert_eq!(o, "did 打开记事本; typed \"2026-12-20\". 写好了");
+        assert!(outcome(&[], &json!({ "ok": false, "error": "超时", "cancelled": false })).contains("Not finished: 超时"));
+        assert!(outcome(&[], &json!({ "ok": false, "error": "已停止", "cancelled": true })).contains("stopped"));
+
+        let now = Instant::now() + REMEMBER_FOR * 2;
+        let turn = |ago: u64, n: usize| Turn { at: now - Duration::from_secs(ago), asked: format!("第 {n} 次"), outcome: "好了".into() };
+        // 太久以前的不带，最多带最近几次
+        let mut turns = vec![turn(REMEMBER_FOR.as_secs() + 1, 0)];
+        assert!(earlier(&turns, now).is_empty());
+        turns.extend((1..=REMEMBER + 1).map(|n| turn(60, n)));
+        let m = earlier(&turns, now);
+        assert_eq!(m.matches("- Asked: ").count(), REMEMBER);
+        assert!(!m.contains("第 1 次") && m.contains("第 2 次") && m.ends_with("The request now: "));
+    }
+
+    #[test]
+    fn new_words_come_first() {
+        assert_eq!(words(0, "打开记事本", &[]), "打开记事本");
+        assert!(words(2, "打开记事本", &[]).starts_with("Updated screen"));
+        let w = words(2, "打开记事本", &["改成明天".to_string()]);
+        assert!(w.contains("改成明天") && !w.contains("打开记事本"));
+        assert!(interrupted(1, 3).contains("during step 2"));
     }
 
     #[test]

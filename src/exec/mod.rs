@@ -33,6 +33,8 @@ pub mod native;
 pub mod overlay;
 #[cfg(windows)]
 pub mod run;
+#[allow(dead_code)]
+pub mod talk;
 #[cfg(windows)]
 pub mod task;
 #[cfg(windows)]
@@ -179,6 +181,18 @@ pub fn cancel() -> Value {
     #[cfg(not(windows))]
     {
         json!({ "cancelled": false })
+    }
+}
+
+/// 前台窗口属于哪个进程
+pub fn front_pid() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        native::foreground_pid()
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 
