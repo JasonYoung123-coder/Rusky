@@ -47,6 +47,42 @@ pub fn region(frame: &Frame, step: &Step) -> (u32, u32, u32, u32) {
     (place(sx, width, w), place(sy, height, h), w, h)
 }
 
+/// 把画图的位置收进画布里：模型给的范围常常超出画布一截，超出的部分画不上去。
+/// 在给的范围里取样，占多数的颜色当作画布，从这些点向四周量到颜色变了为止
+pub fn inside_canvas(frame: &Frame, (x, y, w, h): (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+    let given = (x, y, w, h);
+    if frame.is_empty() {
+        return given;
+    }
+    let (width, height) = (frame.width as usize, frame.height as usize);
+    let color = |px: usize, py: usize| <[u8; 3]>::try_from(&frame.bgra[(py * width + px) * 4..][..3]).unwrap();
+    let like = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 4);
+    let at = |v: f64, size: usize| ((v * size as f64 / 1000.0) as usize).min(size - 1);
+    const N: usize = 9;
+    let spots: Vec<(usize, usize)> = (0..N * N)
+        .map(|i| (at(x + w * ((i % N) as f64 + 0.5) / N as f64, width), at(y + h * ((i / N) as f64 + 0.5) / N as f64, height)))
+        .collect();
+    let same = |c: [u8; 3]| spots.iter().filter(|s| like(color(s.0, s.1), c)).count();
+    let Some(paper) = spots.iter().map(|s| color(s.0, s.1)).max_by_key(|c| same(*c)).filter(|c| same(*c) * 2 > spots.len()) else { return given };
+    let (mut left, mut right, mut top, mut bottom) = (width, 0, height, 0);
+    for &(px, py) in spots.iter().filter(|s| like(color(s.0, s.1), paper)) {
+        left = left.min((0..=px).rev().take_while(|i| like(color(*i, py), paper)).last().unwrap_or(px));
+        right = right.max((px..width).take_while(|i| like(color(*i, py), paper)).last().unwrap_or(px));
+        top = top.min((0..=py).rev().take_while(|i| like(color(px, *i), paper)).last().unwrap_or(py));
+        bottom = bottom.max((py..height).take_while(|i| like(color(px, *i), paper)).last().unwrap_or(py));
+    }
+    // 四周留一点边
+    let fit = |start: f64, span: f64, low: usize, high: usize, size: usize| {
+        let (low, high) = (low as f64 * 1000.0 / size as f64, (high + 1) as f64 * 1000.0 / size as f64);
+        let edge = (high - low) * 0.02;
+        let (a, b) = (start.max(low + edge), (start + span).min(high - edge));
+        (a, b - a)
+    };
+    let ((nx, nw), (ny, nh)) = (fit(x, w, left, right, width), fit(y, h, top, bottom, height));
+    // 收得太小说明认错了画布，照原样画
+    if nw < w * 0.4 || nh < h * 0.4 || nw < 20.0 || nh < 20.0 { given } else { (nx, ny, nw, nh) }
+}
+
 /// 确认前后，目标附近看起来还一样吗。忽略 JPEG 噪点和闪烁的光标，但不能放过一个新出现的按钮。
 pub fn patch_matches(old: &Frame, current: &Frame, step: &Step) -> bool {
     !old.is_empty() && area_matches(old, current, region(old, step))
@@ -178,6 +214,28 @@ pub fn solid(width: u32, height: u32, value: u8) -> Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drawing_stays_on_the_canvas() {
+        // 1000×1000 的画面，灰底，画布在 (200,200)–(800,700)，里面已经有一条线
+        let mut f = solid(1000, 1000, 240);
+        let mut dot = |x: usize, y: usize, v: u8| f.bgra[(y * 1000 + x) * 4..][..3].fill(v);
+        for y in 200..700 {
+            for x in 200..800 {
+                dot(x, y, 255);
+            }
+        }
+        for x in 300..700 {
+            dot(x, 450, 0);
+        }
+        let near = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| [(a.0, b.0), (a.1, b.1), (a.2, b.2), (a.3, b.3)].iter().all(|(a, b)| (a - b).abs() < 0.01);
+        // 下边超出画布：只收下边
+        assert!(near(inside_canvas(&f, (300.0, 300.0, 400.0, 500.0)), (300.0, 300.0, 400.0, 390.0)), "{:?}", inside_canvas(&f, (300.0, 300.0, 400.0, 500.0)));
+        // 本来就在里面：不动
+        assert_eq!(inside_canvas(&f, (300.0, 300.0, 300.0, 300.0)), (300.0, 300.0, 300.0, 300.0));
+        // 认不出画布：不动
+        assert_eq!(inside_canvas(&Frame { width: 0, height: 0, bgra: vec![] }, (1.0, 2.0, 30.0, 40.0)), (1.0, 2.0, 30.0, 40.0));
+    }
 
     fn click(x: f64, y: f64) -> Step {
         Step { action: "click".into(), x: Some(x), y: Some(y), ..Default::default() }

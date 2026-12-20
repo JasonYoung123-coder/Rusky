@@ -65,7 +65,7 @@ fn plain(name: &str) -> String {
 /// 大家常叫、但和开始菜单里的名字对不上的说法（都是 `plain` 之后的写法）
 const ALIASES: &[(&str, &str)] = &[
     ("百度云盘", "百度网盘"), ("百度云", "百度网盘"), ("baidunetdisk", "百度网盘"),
-    ("wechat", "微信"), ("weixin", "微信"), ("dingtalk", "钉钉"), ("feishu", "飞书"), ("lark", "飞书"),
+    ("paint", "画图"), ("mspaint", "画图"), ("画图板", "画图"), ("wechat", "微信"), ("weixin", "微信"), ("dingtalk", "钉钉"), ("feishu", "飞书"), ("lark", "飞书"),
     ("vscode", "visualstudiocode"), ("网易云", "网易云音乐"), ("ps", "adobephotoshop"),
 ];
 
@@ -197,7 +197,7 @@ fn load() -> Vec<App> {
 /// 测试不看这台电脑装了什么
 #[cfg(test)]
 fn load() -> Vec<App> {
-    ["百度网盘", "阿里云盘", "夸克网盘", "企业微信", "剪映专业版", "Adobe Photoshop 2024", "Visual Studio Code", "WPS Office", "WPS 图片", "QQ", "QQ音乐"]
+    ["画图", "百度网盘", "阿里云盘", "夸克网盘", "企业微信", "剪映专业版", "Adobe Photoshop 2024", "Visual Studio Code", "WPS Office", "WPS 图片", "QQ", "QQ音乐"]
         .into_iter()
         .map(|n| App { name: n.into(), id: format!("test.{n}"), exe: None })
         .collect()

@@ -669,6 +669,28 @@ fn follow_up(input: &str) -> Option<(f64, Option<f64>)> {
     Some((px, dir))
 }
 
+/// "打开画图软件，给我画一个雪人"：打开一个认得的程序，再接着做别的。返回那个程序的名字。
+/// 在 megaMaster 的输入框里说话时，靠它分清是要操作电脑还是在听写，所以文件夹和设置（"打开设置，把主题改成深色"
+/// 更像是说给 Agent 的）不算
+pub fn opens_then(input: &str) -> Option<String> {
+    static OPEN: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:先)?(?:打开|开启|启动)(?:一下)?(.+)$"));
+    static NEXT: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:[，,、。；;\s]+|然后|接着|之后|以后|随后|并且|并|再|后|给我|帮我|替我|来)+(.+)$"));
+    let t = zh_tidy(input);
+    let rest: Vec<char> = OPEN.captures(&t)?[1].chars().take(200).collect();
+    let known = |name: &str| match zh_app(name) {
+        Some(id) => (id != "settings" && !FOLDERS.contains(&id)).then(|| id.to_string()),
+        None => match apps::find(name) {
+            Found::One(a) => Some(a.name),
+            _ => None,
+        },
+    };
+    (2..rest.len().min(24)).find_map(|i| {
+        let then: String = rest[i..].iter().collect();
+        NEXT.captures(&then).filter(|c| c[1].chars().count() >= 2)?;
+        known(&rest[..i].iter().collect::<String>())
+    })
+}
+
 /// 带"再滚动一点"的匹配。每次调用都会清掉上一次的方向
 pub fn matches(input: &str) -> Option<Command> {
     matches_at(input, Instant::now())
@@ -711,6 +733,26 @@ mod tests {
 
     fn step(input: &str) -> Option<Step> {
         local(input).map(|c| c.step)
+    }
+
+    #[test]
+    fn opening_an_app_and_then_doing_something_is_a_task() {
+        for (said, app) in [
+            ("打开记事本，写一行今天的日期。", "notepad"),
+            ("请帮我打开QQ音乐然后放一首歌", "QQ音乐"),
+            ("先打开百度云盘，再找到昨天的文件", "百度网盘"),
+            ("打开剪映给我剪一段视频", "剪映专业版"),
+            ("打开计算器算一下", "-"),
+            ("打开百度网盘。", "-"),
+            ("打开设置，把主题改成深色", "-"),
+            ("打开文档，把第二段改掉", "-"),
+            ("打开登录页面，加一个按钮", "-"),
+            ("打开终端，运行测试", "-"),
+            ("别打开记事本，直接写", "-"),
+            ("把记事本打开，然后写一行字", "-"),
+        ] {
+            assert_eq!(opens_then(said).as_deref().unwrap_or("-"), app, "{said}");
+        }
     }
     fn pressed(input: &str) -> Option<String> {
         step(input).filter(|s| s.action == "press").and_then(|s| s.text)

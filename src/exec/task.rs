@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use super::agent::types_first;
 use super::guard::{Guard, GuardError, Signal, SETTLE_MS};
 use super::safety::Step;
-use super::{commands, frame, native, run, screen, talk};
+use super::{commands, frame, native, run, screen, sketch, talk};
 use crate::keystore;
 use crate::model::{self, Client, ModelConfig, BATCH};
 use crate::voice::Emit;
@@ -107,13 +107,38 @@ async fn abortable<T>(work: impl Future<Output = T>, signal: &Signal) -> Option<
 
 /// 模型给的工具参数 → 步骤和给了多少步。多出 BATCH 的不做（步骤有先后，做前面的总是对的），留下的要通过和 desktop.run 相同的校验
 pub fn steps_from(arguments: &str) -> anyhow::Result<(Vec<Step>, usize)> {
-    let v: Value = serde_json::from_str(arguments).map_err(|_| anyhow::anyhow!("模型给的步骤不是合法的 JSON"))?;
+    let mut v: Value = serde_json::from_str(arguments).map_err(|_| anyhow::anyhow!("模型给的步骤不是合法的 JSON，图形里的属性请用单引号"))?;
+    // 偶尔会多包一层：{"arguments": "{\"steps\": …}"}
+    if let Some(inner) = v.get("arguments").and_then(Value::as_str).and_then(|a| serde_json::from_str(a).ok()) {
+        v = inner;
+    }
     let mut steps: Vec<Step> = serde_json::from_value(v.get("steps").cloned().unwrap_or(Value::Null)).map_err(|_| anyhow::anyhow!("模型给的步骤格式不对"))?;
     let given = steps.len();
     steps.truncate(BATCH);
+    // 刚打开程序就画，画布在哪还没看到：先停在这里，看过新画面再画
+    if let Some(i) = steps.iter().position(|s| s.action == "open") {
+        if let Some(j) = steps.iter().skip(i).position(|s| s.action == "sketch") {
+            steps.truncate(i + j);
+        }
+    }
     commands::name_apps(&mut steps);
     run::validate(&steps)?;
     Ok((steps, given))
+}
+
+/// 要画的图里有悬空的部件时，给模型的说明
+fn loose(steps: &[Step]) -> Option<String> {
+    steps.iter().filter(|s| s.action == "sketch").find_map(|s| sketch::floating(&sketch::strokes(s.text.as_deref()?).ok()?))
+}
+
+/// 画图的位置超出画布的，收进来
+fn into_canvas(steps: &mut [Step], shot: &frame::Frame) {
+    for s in steps.iter_mut().filter(|s| s.action == "sketch") {
+        if let (Some(x), Some(y), Some(w), Some(h)) = (s.x, s.y, s.w, s.h) {
+            let (x, y, w, h) = frame::inside_canvas(shot, (x, y, w, h));
+            (s.x, s.y, s.w, s.h) = (Some(x), Some(y), Some(w), Some(h));
+        }
+    }
 }
 
 /// 给界面看的一步：模型给的点击带坐标，不是"在鼠标位置"
@@ -218,6 +243,7 @@ fn work(params: &TaskParams, emit: &Emit, data_dir: &Path, asked: &mut Vec<Strin
     let mut refused = 0;
     let mut changes = 0;
     let mut seen = HashSet::new();
+    let mut redrawn = false;
     let mut marks = Vec::new();
     let mut left = ROUNDS;
     let mut rounds = 0;
@@ -235,7 +261,7 @@ fn work(params: &TaskParams, emit: &Emit, data_dir: &Path, asked: &mut Vec<Strin
         if !said.is_empty() {
             // 新的要求重新计轮数，之前试错的次数也不算了
             asked.extend(said.iter().cloned());
-            (left, refused, changes) = (ROUNDS, 0, 0);
+            (left, refused, changes, redrawn) = (ROUNDS, 0, 0, false);
         }
         left -= 1;
         progress(round, "look", None);
@@ -297,19 +323,39 @@ fn work(params: &TaskParams, emit: &Emit, data_dir: &Path, asked: &mut Vec<Strin
             return fail(format!("{label} 重复了同一个请求，已暂停"), round + 1);
         }
         let (steps, given) = match steps_from(&call.arguments) {
-            Ok(s) => s,
+            Ok((mut s, given)) => {
+                into_canvas(&mut s, &shot);
+                (s, given)
+            }
             // 整批都没执行。告诉模型哪里不行，让它换个做法；一直改不对就停
             Err(e) => {
                 refused += 1;
-                if refused > REFUSALS || serde_json::from_str::<Value>(&call.arguments).is_err() {
+                if refused > REFUSALS {
                     return fail(e.to_string(), round + 1);
                 }
                 forget_picture(&mut messages);
-                messages.push(reply.message);
+                let mut message = reply.message;
+                // 多半是图形里的双引号没转义。坏的 JSON 不能原样带回去，服务端会拒收
+                if serde_json::from_str::<Value>(&call.arguments).is_err() {
+                    if let Some(a) = message.pointer_mut("/tool_calls/0/function/arguments") {
+                        *a = json!("{}");
+                    }
+                }
+                messages.push(message);
                 messages.push(json!({ "role": "tool", "tool_call_id": call.id, "content": refusal(&e.to_string()) }));
                 continue;
             }
         };
+        // 画之前先看部件有没有脱开，让模型改一次。再给的就照画：也许本来就该分开
+        if !redrawn {
+            if let Some(why) = loose(&steps) {
+                redrawn = true;
+                forget_picture(&mut messages);
+                messages.push(reply.message);
+                messages.push(json!({ "role": "tool", "tool_call_id": call.id, "content": why }));
+                continue;
+            }
+        }
         progress(round, "act", Some(steps.iter().map(describe).collect()));
         // 打字和按键会落到前台窗口，所以它必须还是截图里的那个
         let result = if types_first(&steps) && native::foreground() != window {
@@ -367,6 +413,12 @@ mod tests {
         assert_eq!(ok.len(), 2);
         assert_eq!(ok[0].effect.as_deref(), Some("none"));
         assert!(steps_from("not json").is_err());
+        assert_eq!(steps_from(r#"{"arguments":"{\"steps\":[{\"action\":\"wait\",\"effect\":\"none\"}]}"}"#).unwrap().1, 1);
+        // 刚打开程序还没看到画布，图留到下一轮
+        let draw = r#"{"action":"sketch","x":300,"y":300,"w":400,"h":400,"text":"<circle cx='50' cy='50' r='9'/>","effect":"none"}"#;
+        let both = steps_from(&format!(r#"{{"steps":[{{"action":"open","text":"记事本","effect":"none"}},{{"action":"wait","effect":"none"}},{draw}]}}"#)).unwrap();
+        assert_eq!((both.0.len(), both.1), (2, 3));
+        assert_eq!(steps_from(&format!(r#"{{"steps":[{draw}]}}"#)).unwrap().0.len(), 1);
         assert!(steps_from(r#"{"steps":"x"}"#).is_err());
         assert!(steps_from(r#"{"steps":[]}"#).is_err());
         assert!(steps_from(r#"{"steps":[{"action":"open","text":"cmd.exe","effect":"run"}]}"#).is_err());

@@ -278,6 +278,8 @@ fn call(st: &Arc<State>, method: &str, params: Value) -> Result<Value> {
         }
         "desktop.cancel" => Ok(crate::exec::cancel()),
         "desktop.match" => crate::exec::command_match(&params),
+        // 只看一眼这句话是不是"打开某个程序再做点什么"，什么都不执行
+        "desktop.opens" => Ok(json!({ "app": params.get("text").and_then(Value::as_str).and_then(crate::exec::commands::opens_then) })),
         "ping" => Ok(json!("pong")),
         other => Err(anyhow!("未知方法：{other}")),
     }

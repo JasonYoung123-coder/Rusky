@@ -56,13 +56,116 @@ pub fn strokes(svg: &str) -> Result<Vec<Stroke>> {
     if out.len() > STROKES {
         bail!("图里有 {} 笔，最多 {STROKES} 笔", out.len());
     }
-    if !out.iter().flatten().all(|p| p.x.is_finite() && p.y.is_finite() && (-5.0..=105.0).contains(&p.x) && (-5.0..=105.0).contains(&p.y)) {
-        bail!("图形要画在 0–100 的范围里");
+    if !out.iter().flatten().all(|p| p.x.is_finite() && p.y.is_finite()) {
+        bail!("图形的坐标不对");
+    }
+    if !out.iter().flatten().all(|p| (-5.0..=105.0).contains(&p.x) && (-5.0..=105.0).contains(&p.y)) {
+        squeeze(&mut out);
     }
     for p in out.iter_mut().flatten() {
         *p = point(p.x.clamp(0.0, 100.0), p.y.clamp(0.0, 100.0));
     }
+    snap(&mut out);
     Ok(out)
+}
+
+/// (左, 上, 右, 下)
+type Box4 = (f64, f64, f64, f64);
+
+/// 上下两个没挨着的部件：各自的范围，和其中较小的那个由哪些笔组成
+struct Gap {
+    above: Box4,
+    below: Box4,
+    small: Vec<usize>,
+    small_above: bool,
+}
+
+/// 这么小的缝多半是没算准，直接贴上；再大就让模型自己改
+const SNAP: f64 = 8.0;
+
+/// 把差一点就挨着的部件贴上：帽檐和头顶之间的细缝
+fn snap(strokes: &mut [Stroke]) {
+    for _ in 0..6 {
+        let Some(g) = gap(strokes, SNAP) else { return };
+        let by = (g.below.1 - g.above.3) * if g.small_above { 1.0 } else { -1.0 };
+        for i in g.small {
+            strokes[i].iter_mut().for_each(|p| p.y += by);
+        }
+    }
+}
+
+/// 有部件悬空（比如离头顶一大截的帽子）时，给模型看的说明
+pub fn floating(strokes: &[Stroke]) -> Option<String> {
+    let Gap { above: a, below: b, .. } = gap(strokes, 30.0)?;
+    Some(format!(
+        "Nothing was drawn yet, because a part floats: the part at x {:.0} to {:.0} ends at y {:.0}, and the part below it starts at y {:.0}, a gap of {:.0}. If they belong together, move whole parts so they touch, check that the other parts still keep their places, and send the complete picture again. If the gap is intended, send the same picture again.",
+        a.0, a.2, a.3, b.1, b.1 - a.3
+    ))
+}
+
+/// 上下相叠、隔着一段不超过 `far` 的缝的两个部件。
+/// 左右分开的（房子旁边的树）、套在里面的（脸上的眼睛）、离得很远的（天上的太阳）都不算
+fn gap(strokes: &[Stroke], far: f64) -> Option<Gap> {
+    const TOUCH: f64 = 1.0;
+    let dense: Vec<Stroke> = strokes
+        .iter()
+        .map(|s| {
+            let mut out = vec![s[0]];
+            for p in s.windows(2) {
+                let n = ((p[1].x - p[0].x).hypot(p[1].y - p[0].y)).ceil().max(1.0) as usize;
+                out.extend((1..=n).map(|i| i as f64 / n as f64).map(|t| point(p[0].x + (p[1].x - p[0].x) * t, p[0].y + (p[1].y - p[0].y) * t)));
+            }
+            out
+        })
+        .collect();
+    let bounds = |s: &mut dyn Iterator<Item = &Point>| s.fold((f64::MAX, f64::MAX, f64::MIN, f64::MIN), |b, p| (b.0.min(p.x), b.1.min(p.y), b.2.max(p.x), b.3.max(p.y)));
+    let boxes: Vec<_> = strokes.iter().map(|s| bounds(&mut s.iter())).collect();
+    let within = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| a.0 >= b.0 && a.1 >= b.1 && a.2 <= b.2 && a.3 <= b.3;
+    let joined = |i: usize, j: usize| {
+        within(boxes[i], boxes[j]) || within(boxes[j], boxes[i]) || dense[i].iter().any(|p| dense[j].iter().any(|q| (p.x - q.x).hypot(p.y - q.y) <= TOUCH))
+    };
+    // 挨着的归到一组
+    let mut group: Vec<usize> = (0..strokes.len()).collect();
+    for i in 0..strokes.len() {
+        for j in 0..i {
+            if group[i] != group[j] && joined(i, j) {
+                let (from, to) = (group[i], group[j]);
+                group.iter_mut().filter(|g| **g == from).for_each(|g| *g = to);
+            }
+        }
+    }
+    let mut parts: Vec<(Box4, usize)> = Vec::new();
+    for g in 0..strokes.len() {
+        if group.contains(&g) {
+            parts.push((bounds(&mut strokes.iter().zip(&group).filter(|s| *s.1 == g).flat_map(|s| s.0.iter())), g));
+        }
+    }
+    parts.sort_by(|a, b| a.0 .1.total_cmp(&b.0 .1));
+    let size = |b: Box4| (b.2 - b.0) * (b.3 - b.1);
+    parts.iter().enumerate().find_map(|(i, &(a, ga))| {
+        parts[i + 1..].iter().find_map(|&(b, gb)| {
+            let (gap, shared) = (b.1 - a.3, a.2.min(b.2) - a.0.max(b.0));
+            let wide = (a.2 - a.0).min(b.2 - b.0);
+            (gap > TOUCH && gap <= far && wide >= 8.0 && shared >= wide * 0.6).then(|| {
+                let small_above = size(a) <= size(b);
+                let part = if small_above { ga } else { gb };
+                Gap { above: a, below: b, small: (0..strokes.len()).filter(|s| group[*s] == part).collect(), small_above }
+            })
+        })
+    })
+}
+
+/// 模型没按 0–100 写坐标（按屏幕位置、按更大的画板）：图本身没错，把整幅等比例缩放到 0–100 里
+fn squeeze(out: &mut [Stroke]) {
+    let all = || out.iter().flatten();
+    let low = all().fold(point(f64::MAX, f64::MAX), |a, p| point(a.x.min(p.x), a.y.min(p.y)));
+    let high = all().fold(point(f64::MIN, f64::MIN), |a, p| point(a.x.max(p.x), a.y.max(p.y)));
+    let (w, h) = (high.x - low.x, high.y - low.y);
+    let k = 100.0 / w.max(h).max(1.0);
+    let (dx, dy) = ((100.0 - w * k) / 2.0, (100.0 - h * k) / 2.0);
+    for p in out.iter_mut().flatten() {
+        *p = point(dx + (p.x - low.x) * k, dy + (p.y - low.y) * k);
+    }
 }
 
 /// 等比例放进 (x, y, w, h) 这块地方，居中
@@ -224,10 +327,34 @@ mod tests {
 
     #[test]
     fn drawings_that_make_no_sense_are_refused() {
-        for bad in ["", "<text>hi</text>", r#"<circle cx="50" cy="50" r="0"/>"#, r#"<circle cx="300" cy="50" r="9"/>"#, r#"<path d="L1 1 2 2"/>"#, r#"<path d="M1"/>"#] {
+        for bad in ["", "<text>hi</text>", r#"<circle cx="50" cy="50" r="0"/>"#, r#"<path d="L1 1 2 2"/>"#, r#"<path d="M1"/>"#] {
             assert!(strokes(bad).is_err(), "{bad}");
         }
         assert!(strokes(&r#"<line x1="1" y1="1" x2="2" y2="2"/>"#.repeat(STROKES + 1)).is_err());
+    }
+
+    #[test]
+    fn a_floating_hat_is_noticed() {
+        let look = |svg: &str| floating(&strokes(svg).unwrap());
+        let body = "<circle cx='50' cy='50' r='12'/><circle cx='50' cy='78' r='16'/><circle cx='46' cy='48' r='1'/>";
+        let said = look(&format!("<rect x='40' y='10' width='20' height='12'/>{body}")).unwrap();
+        assert!(said.contains("ends at y 22") && said.contains("starts at y 38") && said.contains("gap of 16"), "{said}");
+        // 戴好了
+        assert_eq!(look(&format!("<rect x='40' y='26' width='20' height='12'/>{body}")), None);
+        // 差一点的直接贴上：整个帽子下移 5，身体不动
+        let s = strokes(&format!("<rect x='40' y='21' width='20' height='12'/><line x1='36' y1='33' x2='64' y2='33'/>{body}")).unwrap();
+        assert_eq!((s[0][0], s[1][0], s[2][12].y), (point(40.0, 26.0), point(36.0, 38.0), 62.0));
+        // 旁边的树、天上的太阳、小雪花
+        assert_eq!(look(&format!("<rect x='80' y='30' width='15' height='40'/>{body}")), None);
+        assert_eq!(look("<circle cx='50' cy='8' r='6'/><rect x='30' y='60' width='40' height='30'/>"), None);
+        assert_eq!(look(&format!("<circle cx='50' cy='28' r='2'/>{body}")), None);
+    }
+
+    #[test]
+    fn other_units_are_scaled_to_the_square() {
+        // 按更大的画板写的：比例不变，正好放满
+        let s = strokes(r#"<rect x="200" y="400" width="200" height="400"/>"#).unwrap();
+        assert_eq!((s[0][0], s[0][2]), (point(25.0, 0.0), point(75.0, 100.0)));
     }
 
     #[test]
