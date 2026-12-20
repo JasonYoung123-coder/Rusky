@@ -10,13 +10,16 @@ use super::safety::App;
 use super::takeover::{Pause, Point, TypeDriver};
 
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, HWND, POINT};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT};
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, SetCursorPos};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, EnumWindows, GetCursorPos, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    SetCursorPos, SetForegroundWindow, ShowWindow, SW_RESTORE,
+};
 
 /// 前台窗口所属进程的 pid
 pub fn foreground_pid() -> Option<u32> {
@@ -103,6 +106,44 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
     }
+}
+
+/// Windows 只让刚收到输入的程序把窗口带到前台。发一个不动的鼠标事件，再把这个资格让给要打开的程序
+pub fn allow_front() {
+    let _ = send(&[mouse(MOUSE_EVENT_FLAGS(0), 0)]);
+    unsafe {
+        let _ = AllowSetForegroundWindow(u32::MAX);
+    }
+}
+
+/// 最上面一个符合条件的可见窗口（给的是标题和可执行文件名）；带到前台，最小化的先还原
+pub fn bring_front(wanted: impl Fn(&str, &str) -> bool) -> bool {
+    unsafe extern "system" fn collect(h: HWND, out: LPARAM) -> BOOL {
+        (*(out.0 as *mut Vec<HWND>)).push(h);
+        BOOL(1)
+    }
+    let mut all: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut all as *mut _ as isize));
+        for h in all {
+            let mut title = [0u16; 256];
+            let n = GetWindowTextW(h, &mut title) as usize;
+            if n == 0 || !IsWindowVisible(h).as_bool() {
+                continue;
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if !wanted(&String::from_utf16_lossy(&title[..n]), &process_name(pid).unwrap_or_default()) {
+                continue;
+            }
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+            allow_front();
+            return SetForegroundWindow(h).as_bool();
+        }
+    }
+    false
 }
 
 pub fn cursor() -> Option<Point> {

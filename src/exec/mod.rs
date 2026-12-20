@@ -34,6 +34,8 @@ pub mod overlay;
 #[cfg(windows)]
 pub mod run;
 #[allow(dead_code)]
+pub mod apps;
+#[allow(dead_code)]
 pub mod talk;
 #[cfg(windows)]
 pub mod task;
@@ -335,7 +337,7 @@ impl guard::Host for Desktop {
         }
         // 打字、按键只比对前台窗口那一块：别的窗口、任务栏、megaMaster 自己的进度文字一直在变，
         // 比整张画面会次次误判成"目标变了"。窗口有没有换另外按句柄核对
-        // 打开固定的程序不落在任何窗口上，没有目标可比
+        // 打开程序不落在任何窗口上，没有目标可比
         if step.action == "open" {
             return true;
         }

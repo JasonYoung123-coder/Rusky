@@ -248,6 +248,10 @@ pub fn needs_review(step: &Step) -> bool {
     if step.action == "press" {
         return !SAFE_KEY.is_match(step.text());
     }
+    // 固定名单里的程序都是系统自带或浏览器，开始菜单里的什么都有
+    if step.action == "open" {
+        return super::commands::open_target(step.text()).is_none();
+    }
     matches!(step.action.as_str(), "record" | "copy_region" | "type")
 }
 

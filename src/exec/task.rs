@@ -134,7 +134,7 @@ pub fn describe(step: &Step) -> String {
 
 /// 整批步骤没过校验时给模型的答复
 fn refusal(reason: &str) -> String {
-    format!("None of these steps ran. {reason}. Use only the listed actions, app IDs and supported keys, or find another way.")
+    format!("None of these steps ran. {reason}. Use only the listed actions and supported keys, or find another way.")
 }
 
 /// 第 `done`+1 步动手之前发现画面或前台窗口变了：前面的做了，这一步和后面的都没做

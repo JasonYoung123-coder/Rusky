@@ -86,6 +86,7 @@ pub async fn serve(port: u16, data_dir: PathBuf) -> Result<()> {
 
     let listener = TcpListener::bind(("127.0.0.1", port)).await.context("监听端口失败")?;
     let port = listener.local_addr()?.port();
+    crate::exec::apps::warm();
     println!("RUSKY_READY {}", json!({ "port": port, "version": env!("CARGO_PKG_VERSION") }));
     use std::io::Write;
     std::io::stdout().flush().ok();

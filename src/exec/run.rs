@@ -18,6 +18,7 @@ use super::frame::{base64, crop, png, region};
 use super::guard::{Guard, GuardError, Proposal, ReviewMode, Signal};
 use super::map::Bounds;
 use super::safety::Step;
+use super::apps::{self, App};
 use super::takeover::{self, Pause, Point};
 use super::talk;
 use crate::hotkey;
@@ -79,8 +80,8 @@ pub fn validate(steps: &[Step]) -> Result<()> {
                 }
             }
             "open" => {
-                if commands::open_target(text).is_none() {
-                    bail!("第 {n} 步：不能打开 {text}");
+                if commands::open_target(text).is_none() && apps::get(text).is_none() {
+                    bail!("第 {n} 步：{}", apps::why_not(text));
                 }
             }
             "label" => {
@@ -209,18 +210,25 @@ fn failed(e: anyhow::Error) -> GuardError {
 }
 
 /// 窗口出来并且画完了吗：前台换成了新窗口，而且它连续两次截图没有变化
-fn opened(from: isize, now: isize, still: bool, waited: Duration) -> bool {
+fn opened(changed: bool, still: bool, waited: Duration, patience: Duration) -> bool {
     // 程序本来就在前台、或者没能到前台时，等不到"换窗口"，等够了也算
-    still && (now != from || waited >= Duration::from_millis(1800))
+    still && (changed || waited >= patience)
 }
 
-/// 打开程序后等它的窗口出来、画稳，最多 4 秒。太早截图的话，模型会照着半成品画面给步骤，接着就会被判成"目标变了"
-fn wait_opened(from: isize, signal: &Signal) {
+/// 打开程序后等它的窗口出来、画稳，最多 4 秒；开始菜单里的程序启动慢，最多 8 秒。太早截图的话，模型会照着半成品画面给步骤，接着就会被判成"目标变了"
+fn wait_opened(from: isize, app: Option<&App>, signal: &Signal) {
+    let (patience, most) = if app.is_some() { (Duration::from_secs(5), Duration::from_secs(8)) } else { (Duration::from_millis(1800), Duration::from_secs(4)) };
+    let mut raised = false;
+    let own = || app.and_then(|a| a.exe.as_deref()).is_some_and(|exe| native::front_app().is_some_and(|f| f.id.eq_ignore_ascii_case(exe)));
     let t = Instant::now();
     sleep(400);
     let mut last = (native::foreground(), super::screen::capture());
-    while t.elapsed() < Duration::from_secs(4) && !signal.aborted() {
+    while t.elapsed() < most && !signal.aborted() {
         sleep(150);
+        // 窗口出来了却被压在后面（Windows 不让后台启动的程序抢前台）：带到前面来，后面的步骤才会落在它上面
+        if let Some(app) = app.filter(|_| !raised && native::foreground() == from && !own() && t.elapsed() > Duration::from_millis(900)) {
+            raised = native::bring_front(|title, exe| app.owns(title, exe));
+        }
         let now = (native::foreground(), super::screen::capture());
         let still = last.0 == now.0 && match (&last.1, &now.1) {
             (Some(a), Some(b)) => super::screen::display_bounds()
@@ -229,7 +237,7 @@ fn wait_opened(from: isize, signal: &Signal) {
                 .is_some_and(|part| super::frame::area_matches(a, b, part)),
             _ => false,
         };
-        if opened(from, now.0, still, t.elapsed()) {
+        if opened(now.0 != from || own(), still, t.elapsed(), patience) {
             return;
         }
         last = now;
@@ -297,10 +305,16 @@ fn step(g: &mut Guard<Desktop>, s: &Step, more: bool, bounds: Bounds, require_re
         }
         "open" => {
             hands_off(false)?;
-            let (target, args) = commands::open_target(text).ok_or(GuardError::TargetChanged)?;
             let from = native::foreground();
-            native::open(target, args).map_err(failed)?;
-            wait_opened(from, &g.signal());
+            native::allow_front();
+            if let Some((target, args)) = commands::open_target(text) {
+                native::open(target, args).map_err(failed)?;
+                wait_opened(from, None, &g.signal());
+            } else {
+                let app = apps::get(text).ok_or_else(|| failed(anyhow::anyhow!("开始菜单里没有 {text} 了")))?;
+                apps::launch(&app).map_err(failed)?;
+                wait_opened(from, Some(&app), &g.signal());
+            }
         }
         _ => {
             sleep(400);
@@ -403,10 +417,10 @@ mod tests {
     #[test]
     fn an_opened_window_is_ready_once_it_is_still() {
         let ms = Duration::from_millis;
-        assert!(opened(1, 2, true, ms(600)));
-        assert!(!opened(1, 2, false, ms(600)));
-        assert!(!opened(1, 1, true, ms(600)));
-        assert!(opened(1, 1, true, ms(1800)));
+        assert!(opened(true, true, ms(600), ms(1800)));
+        assert!(!opened(true, false, ms(600), ms(1800)));
+        assert!(!opened(false, true, ms(600), ms(1800)));
+        assert!(opened(false, true, ms(1800), ms(1800)));
     }
 
     #[test]

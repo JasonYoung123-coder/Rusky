@@ -3,15 +3,16 @@
 //! - 只认整句：多一个从句（"向下滚动然后点击"）、带否定（"别打开 Chrome"）都不算，照常交给听写或模型
 //! - 中文说法是这里补的（Opensky 只有几条）；英文说法移植自 Opensky 的 app/commands.js、app/shortcuts.js
 //!   （MIT，Copyright (c) 2026 Saad Kamal and Opensky contributors）
-//! - 命中的指令照样经过安全门控：点击、输入、大多数快捷键按设置要人确认；滚动、翻页、切标签、打开固定程序不问
+//! - 命中的指令照样经过安全门控：点击、输入、大多数快捷键按设置要人确认；滚动、翻页、切标签、打开固定程序不问；打开开始菜单里的程序，设成"每一步都问"时要问
 //! - "再滚动一点"只在上一次即时滚动成功后的 15 秒内有效，方向沿用上一次；中间有别的指令就作废
-//! - 打开程序只认下面的固定名单，不按名字去搜可执行文件
+//! - 打开程序先看下面的固定名单，再看开始菜单（`apps.rs`），不按名字去搜可执行文件
 
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
 
+use super::apps::{self, Found};
 use super::keys::{normalize_shortcut, CHORD_ONLY};
 use super::safety::Step;
 
@@ -65,11 +66,13 @@ fn one_name(name: &str) -> Option<&'static str> {
     listed(bare).or_else(|| zh_app(bare)).or_else(|| listed(&english))
 }
 
-/// 把步骤里要打开的程序名统一成代号，后面的校验、审批文字和防重复都按代号来
+/// 把步骤里要打开的程序名统一成代号，不在固定名单里的换成开始菜单里的全名，后面的校验、审批文字和防重复都按代号来
 pub fn name_apps(steps: &mut [Step]) {
     for s in steps.iter_mut().filter(|s| s.action == "open") {
         if let Some(id) = s.text.as_deref().and_then(app_id) {
             s.text = Some(id.into());
+        } else if let Some(Found::One(app)) = s.text.as_deref().map(apps::find) {
+            s.text = Some(app.name);
         }
     }
 }
@@ -533,6 +536,9 @@ fn chinese(input: &str) -> Option<Step> {
         if let Some(name) = zh_app(&c[1]) {
             return Some(open(name));
         }
+        if let Found::One(app) = apps::find(&c[1]) {
+            return Some(open(&app.name));
+        }
     }
     if let Some(c) = PRESS.captures(&t) {
         // "按左键""按右键"多半是说鼠标键，不当成方向键
@@ -811,6 +817,11 @@ mod tests {
         ] {
             assert_eq!(step(input), Some(open(name)), "{input}");
         }
+        // 固定名单以外的在开始菜单里找；只是相近的不直接打开，留给模型判断
+        assert_eq!(step("帮我打开百度云盘"), Some(open("百度网盘")));
+        assert_eq!(local("打开一下剪映。").unwrap().label, "打开剪映专业版");
+        assert_eq!(step("打开微信"), None);
+        assert_eq!(step("打开终端"), None);
     }
 
     #[test]
